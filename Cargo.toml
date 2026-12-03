@@ -1,0 +1,45 @@
+[package]
+name = "laravel-workers"
+description = "Run Laravel Rust applications on Cloudflare Workers"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+repository = "https://github.com/bosunski/laravel-workers-adapter"
+publish = false
+
+[features]
+inertia-ssr = ["dep:inertia", "dep:serde", "dep:serde-wasm-bindgen", "dep:serde_json"]
+d1-database = ["dep:sqlx-cloudflare-d1", "laravel-rust/database-d1", "worker/d1"]
+do-database = ["dep:sqlx-cloudflare-do", "laravel-rust/database-do"]
+d1-sessions = ["dep:serde_json", "worker/d1"]
+r2-storage = []
+email = []
+queues = ["worker/queue"]
+broadcasting = ["dep:serde", "dep:serde_json"]
+telemetry = ["dep:http-body", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-proto", "dep:tracing", "dep:serde_json", "laravel-rust/opentelemetry"]
+workflows = ["dep:serde", "dep:serde-wasm-bindgen", "dep:wasm-bindgen"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+http-body = { version = "1", optional = true }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"], optional = true }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"], optional = true }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["trace", "gen-tonic-messages", "with-serde"], optional = true }
+tracing = { version = "0.1", optional = true }
+inertia = { package = "inertia-laravel-rust", version = "0.1.1", default-features = false, optional = true }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "1e3f7ef6752eb14242e92fcabdc08bba90af3e53", default-features = false }
+serde = { version = "1", features = ["derive"], optional = true }
+serde-wasm-bindgen = { version = "0.6", optional = true }
+serde_json = { version = "1", optional = true }
+tower-service = "0.3"
+wasm-bindgen = { version = "0.2", optional = true }
+sqlx-cloudflare-do = { version = "=0.3.1", optional = true }
+sqlx-cloudflare-d1 = { version = "=0.2.1", optional = true }
+worker = { version = "=0.9.0", features = ["http"] }
+
+# JavaScript entropy backends for Laravel's transitive getrandom versions.
+getrandom = { version = "0.4", features = ["wasm_js"] }
+getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
