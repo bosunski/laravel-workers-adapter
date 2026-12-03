@@ -2,8 +2,6 @@
 
 #[cfg(feature = "broadcasting")]
 pub mod broadcast;
-#[cfg(feature = "d1-sessions")]
-pub mod d1;
 #[cfg(feature = "d1-database")]
 pub mod database;
 #[cfg(feature = "do-database")]

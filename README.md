@@ -38,7 +38,6 @@ In this example, the app provides `configure_for_workers`, which returns its `Ap
 | `inertia-ssr` | Build and import the JavaScript renderer in the app, then register `laravel_workers::inertia::WorkersSsr::new(render_page)` in the Inertia middleware. |
 | `d1-database` | Configure a Laravel database connection with `d1://BINDING_NAME` and register `database::d1_connections(env)` as an application container instance. The adapter opens that binding for Laravel's models and query builder. |
 | `do-database` | Inside a SQLite-backed Durable Object, register `durable_database::do_connections` and configure a `do://NAME` Laravel connection for models and migrations. |
-| `d1-sessions` | Apply [the migration](migrations/0001_sessions.sql), register `d1::D1SessionStore` using Laravel's session driver hook, and configure the driver and app key. |
 | `r2-storage` | Wrap `r2::R2Storage` with `Disk::from_driver` and register the disk by name using Laravel's storage manager. |
 | `email` | Register `email::WorkersMail` as a Laravel mail transport and supply an Email Sending binding. Each mailable must have one To recipient and no Cc, Bcc, or provider tags. |
 | `broadcasting` | Register `broadcast::DurableBroadcast` as a custom Laravel broadcast connection. The app authorizes the socket upgrade and implements the namespace's internal `POST /broadcast` handler. |
@@ -66,6 +65,11 @@ delivery. The application sends a signal using its Workflow binding.
 The `do-database` feature registers a `do://NAME` connection from within a SQLite Durable
 Object. Laravel migrations use a migration plan there. Use `execute_atomic_batch` to submit prepared
 Laravel statements as one atomic operation on D1 or Durable Object SQLite.
+
+For D1 sessions, enable `d1-database`, set `SESSION_DRIVER=database`, and set `SESSION_CONNECTION`
+to your Laravel D1 connection name. Use Laravel's migration runner to install the `sessions` schema.
+On the current framework revision, create the schema in a `MigrationPlan` since the
+`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/1e3f7ef6752eb14242e92fcabdc08bba90af3e53/docs/session.md#the-database-session-table)
 
 Cloudflare D1 rejects Laravel's `begin()` and `transaction()` calls with a D1-specific error.
 Use `execute_atomic_batch` when you can prepare all statements up front. If a write depends on
