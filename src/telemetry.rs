@@ -1,13 +1,11 @@
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context as PollContext, Poll};
+mod response_body;
 
-use laravel::axum::body::Body;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use worker::send::SendWrapper;
 
 use laravel::Application;
+use laravel::axum::body::Body;
 use laravel::foundation::ApplicationBuilder;
 use opentelemetry::Context;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
@@ -17,6 +15,9 @@ use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider, Span, SpanData, SpanProcessor};
 use tracing::instrument::WithSubscriber;
 use worker::{Env, Fetch, Headers, HttpRequest, Method, Request, RequestInit};
+
+use self::response_body::TracedBody;
+use crate::http::incoming::with_workers_fetch;
 
 const MAX_SPANS: usize = 256;
 
@@ -44,7 +45,7 @@ impl WorkersTelemetry {
         env: Env,
         context: worker::Context,
     ) -> worker::Result<laravel::axum::response::Response> {
-        let app = super::with_workers_fetch(application)
+        let app = with_workers_fetch(application)
             .try_create()
             .map_err(super::worker_error)?;
         let trace = InvocationTrace::new(&self.service, false);
@@ -54,11 +55,13 @@ impl WorkersTelemetry {
             .await;
         match response {
             Ok(response) => Ok(response.map(|body| {
-                Body::new(TracedBody {
-                    body: Some(body),
+                Body::new(TracedBody::new(
+                    body,
                     dispatch,
-                    completion: Some((SendWrapper::new(context), self.clone(), trace)),
-                })
+                    context,
+                    self.clone(),
+                    trace,
+                ))
             })),
             Err(error) => {
                 context.wait_until(trace.finish(self.clone()));
@@ -149,64 +152,6 @@ impl InvocationTrace {
         {
             worker::console_error!("OTLP export failed: {error}");
         }
-    }
-}
-
-struct TracedBody {
-    body: Option<Body>,
-    dispatch: tracing::Dispatch,
-    completion: Option<(
-        SendWrapper<worker::Context>,
-        WorkersTelemetry,
-        InvocationTrace,
-    )>,
-}
-
-impl TracedBody {
-    fn finish(&mut self) {
-        tracing::dispatcher::with_default(&self.dispatch, || drop(self.body.take()));
-        if let Some((context, exporter, trace)) = self.completion.take() {
-            context.wait_until(trace.finish(exporter));
-        }
-    }
-}
-
-impl Drop for TracedBody {
-    fn drop(&mut self) {
-        self.finish();
-    }
-}
-
-impl http_body::Body for TracedBody {
-    type Data = bytes::Bytes;
-    type Error = laravel::axum::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut PollContext<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let this = &mut *self;
-        let result = tracing::dispatcher::with_default(&this.dispatch, || match &mut this.body {
-            Some(body) => Pin::new(body).poll_frame(cx),
-            None => Poll::Ready(None),
-        });
-        if matches!(result, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
-            this.finish();
-        }
-        result
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body
-            .as_ref()
-            .is_none_or(http_body::Body::is_end_stream)
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.body.as_ref().map_or_else(
-            || http_body::SizeHint::with_exact(0),
-            http_body::Body::size_hint,
-        )
     }
 }
 
