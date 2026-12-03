@@ -28,7 +28,7 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["trace", "gen-tonic-messages", "with-serde"], optional = true }
 tracing = { version = "0.1", optional = true }
 inertia = { package = "inertia-laravel-rust", version = "0.1.1", default-features = false, optional = true }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "1e3f7ef6752eb14242e92fcabdc08bba90af3e53", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "9f412f21882f149e0b43dc48d129808539736ece", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
 serde-wasm-bindgen = { version = "0.6", optional = true }
 serde_json = { version = "1", optional = true }

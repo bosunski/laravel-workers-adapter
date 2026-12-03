@@ -9,7 +9,7 @@ Add the adapter and the matching Laravel Rust revision to your Worker's `Cargo.t
 ```toml
 [dependencies]
 laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter" }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "1e3f7ef6752eb14242e92fcabdc08bba90af3e53", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "9f412f21882f149e0b43dc48d129808539736ece", default-features = false }
 worker = { version = "=0.9.0", features = ["http"] }
 ```
 
@@ -69,7 +69,7 @@ Laravel statements as one atomic operation on D1 or Durable Object SQLite.
 For D1 sessions, enable `d1-database`, set `SESSION_DRIVER=database`, and set `SESSION_CONNECTION`
 to your Laravel D1 connection name. Use Laravel's migration runner to install the `sessions` schema.
 On the current framework revision, create the schema in a `MigrationPlan` since the
-`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/1e3f7ef6752eb14242e92fcabdc08bba90af3e53/docs/session.md#the-database-session-table)
+`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/9f412f21882f149e0b43dc48d129808539736ece/docs/session.md#the-database-session-table)
 
 Cloudflare D1 rejects Laravel's `begin()` and `transaction()` calls with a D1-specific error.
 Use `execute_atomic_batch` when you can prepare all statements up front. If a write depends on
@@ -90,4 +90,5 @@ the same exporter for queue invocations to continue traces from Laravel's job pa
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo clippy --locked --target wasm32-unknown-unknown --all-features -- -D warnings
+cargo build --locked --target wasm32-unknown-unknown --no-default-features --features do-database
 ```
