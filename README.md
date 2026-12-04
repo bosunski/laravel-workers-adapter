@@ -91,7 +91,8 @@ Worker's JavaScript entry point. In Rust, dispatch an invocation detected by
 `workflow::Invocation::from_env` to the app's Laravel workflow. Use
 `workflow::ensure_started` and `workflow::signal` to start the named instance
 and deliver application events. Supply a Laravel run ID when starting a Workflow
-that uses this adapter.
+that uses this adapter. When the runtime does not expose an instance ID, pass a
+`runId` function to the entry point factory to read it from the payload.
 
 ## Durable Objects with HTTP and RPC
 
