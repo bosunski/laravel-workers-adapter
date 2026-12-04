@@ -8,9 +8,11 @@ pub mod database;
 pub mod durable_database {
     pub use crate::database::{DurableLaravel, do_connections};
 }
+pub mod bindings;
 #[cfg(feature = "email")]
 pub mod email;
 mod http;
+
 #[cfg(feature = "inertia-ssr")]
 pub mod inertia;
 #[cfg(feature = "queues")]
@@ -22,6 +24,8 @@ pub mod schedule;
 pub mod telemetry;
 #[cfg(feature = "workflows")]
 pub mod workflow;
+
+pub use bindings::WorkerBindings;
 
 pub use http::WorkersFetch;
 pub use http::incoming::{dispatch, fetch};

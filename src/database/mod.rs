@@ -6,7 +6,7 @@ mod d1;
 mod durable_object;
 
 #[cfg(feature = "d1-database")]
-pub use d1::d1_connections;
+pub use d1::{D1Migrations, d1_connections};
 #[cfg(feature = "do-database")]
 pub use durable_object::do_connections;
 

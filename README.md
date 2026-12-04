@@ -9,7 +9,7 @@ Add the adapter and the matching Laravel Rust revision to your Worker's `Cargo.t
 ```toml
 [dependencies]
 laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter" }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "9f412f21882f149e0b43dc48d129808539736ece", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "5ae8d158242c8cb9084e08940c39d7cdacee8d14", default-features = false }
 worker = { version = "=0.9.0", features = ["http"] }
 ```
 
@@ -31,18 +31,18 @@ async fn fetch(request: HttpRequest, env: Env, _context: Context) -> worker::Res
 }
 ```
 
-In this example, the app provides `configure_for_workers`, which returns its `ApplicationBuilder` with Worker environment settings applied. Route handlers can retrieve `Env` from Laravel's request extensions. Configure the app's session, cache, database, and other services for the bindings it uses. The deployment still compiles the app for `wasm32-unknown-unknown` and uses Wrangler to run the bundled Worker.
+In this example, the app provides `configure_for_workers`, which returns its `ApplicationBuilder` with Worker environment settings applied. Route handlers can retrieve `Env` from Laravel's request extensions. Use `WorkerBindings` to map your Wrangler bindings to Laravel drivers. The raw `Env` is also available in the service container. The deployment still compiles the app for `wasm32-unknown-unknown` and uses Wrangler to run the bundled Worker.
 
 | Cargo feature | Application setup |
 | --- | --- |
 | `inertia-ssr` | Build and import the JavaScript renderer in the app, then register `laravel_workers::inertia::WorkersSsr::new(render_page)` in the Inertia middleware. |
-| `d1-database` | Configure a Laravel database connection with `d1://BINDING_NAME` and register `database::d1_connections(env)` as an application container instance. The adapter opens that binding for Laravel's models and query builder. |
-| `do-database` | Inside a SQLite-backed Durable Object, register `durable_database::do_connections` and configure a `do://NAME` Laravel connection for models and migrations. |
-| `r2-storage` | Wrap `r2::R2Storage` with `Disk::from_driver` and register the disk by name using Laravel's storage manager. |
+| `d1-database` | Use `WorkerBindings::d1` for the primary database and `database::D1Migrations` to run the application's registered migrations on first boot. |
+| `do-database` | Use `durable_database::DurableLaravel` to serve Laravel HTTP routes or run trusted RPC handlers on the object's SQLite connection. |
+| `r2-storage` | Use `WorkerBindings::r2_disk` for a named Laravel filesystem disk. |
 | `email` | Register `email::WorkersMail` as a Laravel mail transport and supply an Email Sending binding. Each mailable must have one To recipient and no Cc, Bcc, or provider tags. |
-| `broadcasting` | Register `broadcast::DurableBroadcast` as a custom Laravel broadcast connection. The app authorizes the socket upgrade and implements the namespace's internal `POST /broadcast` handler. |
+| `broadcasting` | Use `WorkerBindings::broadcast` for a named Laravel broadcast connection. The app authorizes the socket upgrade and implements the namespace's internal `POST /broadcast` handler. |
 | `workflows` | Boot a Laravel application in the Workflow entrypoint, then invoke a `#[workflow]` handler with `laravel::workflow::execute` and `workflow::WorkersSteps`. The app creates and addresses Cloudflare runs. |
-| `queues` | Register `queue::WorkersQueue` for a named binding and call `queue::process_batch` inside the booted application scope. |
+| `queues` | Use `WorkerBindings::queue` for the default queue connection and call `queue::consume` with the booted application in the Worker queue event. |
 | `telemetry` | Use `telemetry::WorkersTelemetry` to export request and queue traces to an HTTP/JSON OTLP collector. |
 
 The Inertia renderer receives the page object and resolves to `{ head: string[], body: string }`. Inertia renders on the client when SSR fails. Keep the renderer and browser bundle on the same components. The app controls its template, asset version, and Wrangler static assets.
@@ -62,14 +62,16 @@ Workflows. Pass `WorkersSteps::new` a function receiving `(name, config, work)` 
 `Run::wait_for` to `step.waitForEvent`. Cloudflare owns run creation, history, retries, and signal
 delivery. The application sends a signal using its Workflow binding.
 
-The `do-database` feature registers a `do://NAME` connection from within a SQLite Durable
-Object. Laravel migrations use a migration plan there. Use `execute_atomic_batch` to submit prepared
+Pass the same migration catalog to the Worker application and `DurableLaravel`. Tag an object migration
+with `#[laravel::db::migration(connection = "timeline")]`, using the Laravel connection name you pass
+to `DurableLaravel::new`. The unmarked migrations run on the primary database. Each object runs the
+migrations for its named connection and records them in its own SQLite ledger. Use `MigrationPlan`
+for D1 and Durable Object SQLite migrations. Use `execute_atomic_batch` to submit prepared
 Laravel statements as one atomic operation on D1 or Durable Object SQLite.
 
-For D1 sessions, enable `d1-database`, set `SESSION_DRIVER=database`, and set `SESSION_CONNECTION`
-to your Laravel D1 connection name. Use Laravel's migration runner to install the `sessions` schema.
+For D1 sessions, use `WorkerBindings::database_sessions` with your Laravel D1 connection name. Use Laravel's migration runner to install the `sessions` schema.
 On the current framework revision, create the schema in a `MigrationPlan` since the
-`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/9f412f21882f149e0b43dc48d129808539736ece/docs/session.md#the-database-session-table)
+`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/5ae8d158242c8cb9084e08940c39d7cdacee8d14/docs/session.md#the-database-session-table)
 
 Cloudflare D1 rejects Laravel's `begin()` and `transaction()` calls with a D1-specific error.
 Use `execute_atomic_batch` when you can prepare all statements up front. If a write depends on

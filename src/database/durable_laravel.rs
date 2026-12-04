@@ -23,7 +23,13 @@ pub struct DurableLaravel {
 }
 
 impl DurableLaravel {
+    /// Use the named subset of a shared catalog, or a dedicated catalog of unmarked migrations.
     pub fn new(state: State, name: &'static str, migrations: Migrations) -> Self {
+        let migrations = if migrations.has_connection_targets() {
+            migrations.for_connection(name, false)
+        } else {
+            migrations
+        };
         Self {
             state: Arc::new(SendWrapper::new(state)),
             name,
