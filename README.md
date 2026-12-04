@@ -110,9 +110,6 @@ let laravel = DurableLaravel::new(state, "timeline", migrations!("timeline-migra
 - Call `laravel.scope(builder, env, action).await` from a method exported as a binding RPC. The
   action uses Laravel models and services in the same object. It runs without HTTP middleware, so
   keep the RPC internal or authorize it explicitly. Use your SDK's RPC bridge to expose the method.
-- Use `with_provisioning_key("timeline-ready")` if a trusted operation should provision an object
-  before HTTP traffic can reach it. A successful scoped action sets that key. Keep it stable across
-  deployments. Without a provisioning key, the first HTTP request can initialize the schema.
 
 The adapter opens the object's `do://` connection, boots Laravel, and checks its migration ledger
 on first use of each active object. Both entry points wait for pending migrations before running

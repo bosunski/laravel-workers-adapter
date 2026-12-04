@@ -20,7 +20,6 @@ pub struct DurableLaravel {
     name: &'static str,
     migrations: Migrations,
     migrated: Rc<Cell<bool>>,
-    provisioning_key: Option<&'static str>,
 }
 
 impl DurableLaravel {
@@ -30,16 +29,7 @@ impl DurableLaravel {
             name,
             migrations,
             migrated: Rc::new(Cell::new(false)),
-            provisioning_key: None,
         }
-    }
-
-    /// Require a successful trusted `scope` call before accepting HTTP requests.
-    /// Use a stable key so existing instances remain reachable across deployments.
-    #[must_use]
-    pub fn with_provisioning_key(mut self, key: &'static str) -> Self {
-        self.provisioning_key = Some(key);
-        self
     }
 
     /// Serve ordinary Laravel routes and middleware using this object's connection.
@@ -49,15 +39,6 @@ impl DurableLaravel {
         request: HttpRequest,
         env: Env,
     ) -> worker::Result<laravel::axum::response::Response> {
-        if let Some(key) = self.provisioning_key
-            && self.state.storage().get::<bool>(key).await? != Some(true)
-        {
-            return laravel::axum::response::Response::builder()
-                .status(404)
-                .body(laravel::axum::body::Body::empty())
-                .map_err(worker_error);
-        }
-
         let app = self.boot(app, env.clone()).await?;
         route(app, request, env).await
     }
@@ -71,14 +52,7 @@ impl DurableLaravel {
         operation: impl AsyncFnOnce() -> laravel::Result<T>,
     ) -> worker::Result<T> {
         let app = self.boot(app, env).await?;
-        let result = app.scope(operation).await.map_err(worker_error)?;
-        if let Some(key) = self.provisioning_key
-            && self.state.storage().get::<bool>(key).await? != Some(true)
-        {
-            self.state.storage().put(key, true).await?;
-        }
-
-        Ok(result)
+        app.scope(operation).await.map_err(worker_error)
     }
 
     async fn boot(&self, app: ApplicationBuilder, env: Env) -> worker::Result<Application> {
