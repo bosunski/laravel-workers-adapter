@@ -31,11 +31,19 @@ pub(crate) fn with_workers_fetch(application: ApplicationBuilder) -> Application
 /// Serves a configured Laravel application, with the Worker's bindings in request extensions.
 pub async fn dispatch(
     application: Application,
+    request: HttpRequest,
+    env: Env,
+) -> worker::Result<Response> {
+    application.boot().await.map_err(worker_error)?;
+    route(application, request, env).await
+}
+
+pub(crate) async fn route(
+    application: Application,
     mut request: HttpRequest,
     env: Env,
 ) -> worker::Result<Response> {
     request.extensions_mut().insert(env);
-    application.boot().await.map_err(worker_error)?;
     Ok(application.into_router().call(request).await?)
 }
 

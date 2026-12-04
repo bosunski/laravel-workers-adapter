@@ -92,3 +92,28 @@ rustup target add wasm32-unknown-unknown
 cargo clippy --locked --target wasm32-unknown-unknown --all-features -- -D warnings
 cargo build --locked --target wasm32-unknown-unknown --no-default-features --features do-database
 ```
+
+### Serve Laravel inside a Durable Object
+
+Enable `do-database` and construct a `DurableLaravel` once per SQLite-backed object.
+Give it the connection name used by your models and that object's migrations.
+
+```rust
+use laravel::db::migrations;
+use laravel_workers::durable_database::DurableLaravel;
+
+let laravel = DurableLaravel::new(state, "timeline", migrations!("timeline-migrations"));
+```
+
+- Call `laravel.fetch(builder, request, env).await` from the object's fetch handler. Laravel handles
+  routing, middleware, and HTTP responses.
+- Call `laravel.scope(builder, env, action).await` from a method exported as a binding RPC. The
+  action uses Laravel models and services in the same object. It runs without HTTP middleware, so
+  keep the RPC internal or authorize it explicitly. Use your SDK's RPC bridge to expose the method.
+- Use `with_provisioning_key("timeline-ready")` if a trusted operation should provision an object
+  before HTTP traffic can reach it. A successful scoped action sets that key. Keep it stable across
+  deployments. Without a provisioning key, the first HTTP request can initialize the schema.
+
+The adapter opens the object's `do://` connection, boots Laravel, and checks its migration ledger
+on first use of each active object. Both entry points wait for pending migrations before running
+app code. Add forward migrations normally and keep existing migration filenames.

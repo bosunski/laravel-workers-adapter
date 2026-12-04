@@ -6,7 +6,7 @@ pub mod broadcast;
 pub mod database;
 #[cfg(feature = "do-database")]
 pub mod durable_database {
-    pub use crate::database::do_connections;
+    pub use crate::database::{DurableLaravel, do_connections};
 }
 #[cfg(feature = "email")]
 pub mod email;

@@ -9,3 +9,8 @@ mod durable_object;
 pub use d1::d1_connections;
 #[cfg(feature = "do-database")]
 pub use durable_object::do_connections;
+
+#[cfg(feature = "do-database")]
+mod durable_laravel;
+#[cfg(feature = "do-database")]
+pub use durable_laravel::DurableLaravel;
