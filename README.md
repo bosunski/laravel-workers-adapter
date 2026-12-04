@@ -18,6 +18,30 @@ Enable the adapter features your app uses. For example, add `features = ["inerti
 revision in the app and the adapter so their framework types match. The adapter currently depends
 on a framework fork for Wasm support and extension points.
 
+## Official Inertia starter
+
+For the starter layout, enable `inertia-ssr` and `vite` on the Worker dependency,
+and use the same adapter revision with `vite-build` as a build dependency.
+
+```rust
+#[worker::event(fetch)]
+async fn fetch(
+    request: worker::HttpRequest,
+    env: worker::Env,
+    _: worker::Context,
+) -> worker::Result<laravel::axum::response::Response> {
+    let app = laravel_workers::vite_views!(crate::configure(), "../resources/views");
+    laravel_workers::starter::fetch(app, request, env).await
+}
+```
+
+Call `laravel_workers::vite_build::starter()` in the Worker build script. In the
+app's existing Inertia middleware, add `laravel_workers::inertia_starter!()`
+under the Wasm target guard. The app supplies its React pages, Vite builds, and
+Wrangler static assets. Set `APP_KEY` as a Worker secret. The starter can use
+`APP_URL` to set the application's public URL and `INERTIA_SSR=false` to turn
+off server rendering.
+
 ## Worker entry point
 
 ```rust
@@ -49,7 +73,7 @@ The Inertia renderer receives the page object and resolves to `{ head: string[],
 
 The Workers transport handles Laravel HTTP client requests with in-memory bodies. It passes redirects to the caller and cancels abandoned requests and response streams. The app can override Laravel's default HTTP client using normal service registration, or use `dispatch` with an application configured elsewhere.
 
-Use `schedule::scheduled(application, event)` in a Cron entrypoint to run Laravel's callbacks and jobs for the trigger time. Scheduled callbacks can inject `schedule::ScheduledAt`.
+Use `scheduled_event!` to export a Cron callback and `schedule::scheduled(application, event)` to run Laravel's due tasks. The D1 integration also provides `D1Migrations::fetch`, `consume`, and `scheduled` to prepare the schema before dispatch. Scheduled callbacks can inject `schedule::ScheduledAt`.
 
 The broadcast transport supports private and presence channels with an application-supplied prefix.
 Its internal POST body is `{ event, channel, payload, except }`. The Durable Object owns
@@ -60,7 +84,14 @@ Use `Run::step_with` with a repeatable Rust closure and a constant retry delay f
 Workflows. Pass `WorkersSteps::new` a function receiving `(name, config, work)` that calls
 `step.do(name, config, ({ attempt }) => work(attempt))`. Supply `WorkersSteps::with_wait` to map
 `Run::wait_for` to `step.waitForEvent`. Cloudflare owns run creation, history, retries, and signal
-delivery. The application sends a signal using its Workflow binding.
+delivery. Enable `workflows` on the runtime and build dependencies to package
+the Workflow entry point. Call `workflow_build::write_entrypoint(".workflow.mjs")`
+from the Worker build script and export `workflowEntrypoint(Worker)` from the
+Worker's JavaScript entry point. In Rust, dispatch an invocation detected by
+`workflow::Invocation::from_env` to the app's Laravel workflow. Use
+`workflow::ensure_started` and `workflow::signal` to start the named instance
+and deliver application events. Supply a Laravel run ID when starting a Workflow
+that uses this adapter.
 
 ## Durable Objects with HTTP and RPC
 

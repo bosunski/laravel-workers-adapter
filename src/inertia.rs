@@ -51,3 +51,49 @@ async fn render(render_page: RenderPage, page: &Page) -> Result<RenderedPage, &'
     serde_wasm_bindgen::from_value(result)
         .map_err(|_| "the JavaScript renderer returned an invalid response")
 }
+
+/// Configure Inertia with the Worker's built renderer when Laravel enables SSR.
+#[macro_export]
+macro_rules! inertia_ssr {
+    ($config:expr) => {
+        $crate::inertia_ssr!($config, "/.ssr/render.mjs")
+    };
+    ($config:expr, $module:literal) => {{
+        use ::wasm_bindgen::prelude::*;
+
+        #[wasm_bindgen(module = $module)]
+        extern "C" {
+            #[wasm_bindgen(catch, js_name = renderPage)]
+            fn render_page(page: JsValue) -> Result<::worker::js_sys::Promise, JsValue>;
+        }
+
+        let config = $config;
+        if ::laravel::config().inertia.ssr {
+            config.ssr($crate::inertia::WorkersSsr::new(render_page))
+        } else {
+            config
+        }
+    }};
+}
+
+/// Supply the official starter's embedded root view, Vite version, and Workers SSR.
+/// Use within a Laravel Inertia middleware implementation on Wasm.
+#[macro_export]
+macro_rules! inertia_starter {
+    () => {
+        fn root_view(
+            &self,
+            page: &::laravel::inertia::RootPage<'_>,
+        ) -> ::laravel::Result<::laravel::view::Html> {
+            page.view("starter::app").render()
+        }
+
+        fn version(&self) -> Option<String> {
+            Some(env!("VITE_ASSET_VERSION").into())
+        }
+
+        fn configure(&self, config: ::laravel::inertia::Config) -> ::laravel::inertia::Config {
+            $crate::inertia_ssr!(config)
+        }
+    };
+}

@@ -4,7 +4,8 @@ use futures_util::future::BoxFuture;
 use laravel::workflow::{StepExecutor, StepOptions, StepWork};
 use laravel::{Error, Result};
 use serde::Serialize;
-use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use serde_wasm_bindgen::Serializer;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use worker::js_sys::{Function, Promise};
 use worker::send::{SendFuture, SendWrapper};
 use worker::wasm_bindgen_futures::{JsFuture, future_to_promise};
@@ -139,4 +140,147 @@ fn duration(duration: Duration) -> String {
 
 fn binding_error(error: JsValue) -> Error {
     Error::msg(worker::Error::from(error).to_string())
+}
+
+/// An invocation from the adapter's Cloudflare Workflow entry point.
+pub struct Invocation(WorkersSteps);
+
+impl Invocation {
+    /// Detect the callbacks supplied by the Workflow runtime.
+    pub fn from_env(env: &worker::Env) -> worker::Result<Option<Self>> {
+        use worker::js_sys::Reflect;
+
+        let step = Reflect::get(env, &"__laravelWorkflowStep".into())?;
+        if step.is_undefined() {
+            return Ok(None);
+        }
+
+        let step = step
+            .dyn_into()
+            .map_err(|_| crate::worker_error("invalid Workflow step callback"))?;
+        let wait = Reflect::get(env, &"__laravelWorkflowWait".into())?
+            .dyn_into()
+            .map_err(|_| crate::worker_error("invalid Workflow wait callback"))?;
+        Ok(Some(Self(WorkersSteps::new(step).with_wait(wait))))
+    }
+
+    /// Run a Laravel workflow built from the Cloudflare instance's input.
+    pub async fn run<T, W>(
+        self,
+        request: worker::HttpRequest,
+        app: &laravel::Application,
+        workflow: impl FnOnce(T) -> W,
+    ) -> worker::Result<worker::Response>
+    where
+        T: serde::de::DeserializeOwned,
+        W: laravel::workflow::Workflow,
+    {
+        #[derive(serde::Deserialize)]
+        struct Input<T> {
+            id: String,
+            timestamp: i64,
+            payload: T,
+        }
+
+        let body = laravel::axum::body::to_bytes(
+            laravel::axum::body::Body::new(request.into_body()),
+            1024 * 1024,
+        )
+        .await
+        .map_err(crate::worker_error)?;
+        let input: Input<T> = serde_json::from_slice(&body).map_err(crate::worker_error)?;
+        let timestamp = laravel::time::Timestamp::from_millisecond(input.timestamp)
+            .map_err(crate::worker_error)?;
+        let id = input.id.parse().map_err(crate::worker_error)?;
+        let workflow = workflow(input.payload);
+
+        app.scope(async || {
+            SendFuture::new(laravel::workflow::execute(
+                workflow,
+                id,
+                timestamp,
+                std::sync::Arc::new(self.0),
+            ))
+            .await
+        })
+        .await
+        .map_err(crate::worker_error)?;
+        worker::Response::empty().map(|response| response.with_status(204))
+    }
+}
+
+/// Start the named instance, accepting an existing instance with the same ID.
+pub async fn ensure_started(
+    env: &worker::Env,
+    binding: &str,
+    id: &str,
+    input: impl Serialize,
+) -> Result<()> {
+    SendFuture::new(async {
+        let input =
+            serde_wasm_bindgen::to_value(&input).map_err(|error| Error::msg(error.to_string()))?;
+        JsFuture::from(ensure_workflow(env, binding, id, input).map_err(binding_error)?)
+            .await
+            .map_err(binding_error)?;
+        Ok(())
+    })
+    .await
+}
+
+/// Deliver an event to the named Workflow instance.
+pub async fn signal(
+    env: &worker::Env,
+    binding: &str,
+    id: &str,
+    event: &str,
+    payload: impl Serialize,
+) -> Result<()> {
+    SendFuture::new(async {
+        let payload = payload
+            .serialize(&Serializer::json_compatible())
+            .map_err(|error| Error::msg(error.to_string()))?;
+        JsFuture::from(signal_workflow(env, binding, id, event, payload).map_err(binding_error)?)
+            .await
+            .map_err(binding_error)?;
+        Ok(())
+    })
+    .await
+}
+
+#[wasm_bindgen(inline_js = "
+export async function ensureWorkflow(env, binding, id, params) {
+    const workflow = env[binding];
+    try {
+        await workflow.create({ id, params });
+    } catch (error) {
+        try {
+            await (await workflow.get(id)).status();
+        } catch {
+            throw error;
+        }
+    }
+}
+
+export async function signalWorkflow(env, binding, id, type, payload) {
+    const instance = await env[binding].get(id);
+    await instance.sendEvent({ type, payload });
+}
+")]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = ensureWorkflow)]
+    fn ensure_workflow(
+        env: &worker::Env,
+        binding: &str,
+        id: &str,
+        input: JsValue,
+    ) -> std::result::Result<Promise, JsValue>;
+
+    #[wasm_bindgen(catch, js_name = signalWorkflow)]
+    fn signal_workflow(
+        env: &worker::Env,
+        binding: &str,
+        id: &str,
+        event: &str,
+        payload: JsValue,
+    ) -> std::result::Result<Promise, JsValue>;
 }

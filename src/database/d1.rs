@@ -70,6 +70,27 @@ impl D1Migrations {
         Ok(())
     }
 
+    /// Serve an HTTP request once the D1 schema is ready.
+    pub async fn fetch(
+        &self,
+        builder: ApplicationBuilder,
+        request: worker::HttpRequest,
+        env: Env,
+    ) -> worker::Result<laravel::axum::response::Response> {
+        crate::http::incoming::route(self.boot(builder).await?, request, env).await
+    }
+
+    /// Run a queue delivery once the D1 schema is ready.
+    #[cfg(feature = "queues")]
+    pub async fn consume(
+        &self,
+        builder: ApplicationBuilder,
+        connection: &str,
+        batch: worker::MessageBatch<String>,
+    ) -> worker::Result<()> {
+        crate::queue::consume(&self.boot(builder).await?, connection, batch).await
+    }
+
     /// Run Laravel's due tasks after the primary schema is ready.
     pub async fn scheduled(
         &self,
