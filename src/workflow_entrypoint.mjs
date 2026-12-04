@@ -8,7 +8,9 @@ export function workflowEntrypoint(Worker, { runId } = {}) {
                 throw new Error('The Workflow event must supply a Laravel run ID.');
             }
 
-            const runStep = (name, options, work) => step.do(name, options, ({ attempt }) => work(attempt));
+            const runStep = async (name, options, work) => {
+                return await step.do(name, options, ({ attempt }) => work(attempt));
+            };
             const waitForEvent = async (type, timeout) => {
                 const signal = await step.waitForEvent(type, { type, timeout });
                 return JSON.stringify(signal.payload);
