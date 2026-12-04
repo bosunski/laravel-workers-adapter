@@ -2,7 +2,11 @@ use laravel::foundation::ApplicationBuilder;
 use worker::Env;
 
 #[cfg(feature = "r2-storage")]
-use laravel::storage::{Disk, StorageManager};
+use laravel::{
+    container::{Container, Registrar},
+    foundation::ServiceProvider,
+    storage::{Disk, StorageManager},
+};
 
 /// Map Cloudflare bindings to Laravel connections and expose the raw `Env` in the container.
 pub struct WorkerBindings<'a> {
@@ -126,27 +130,49 @@ impl<'a> WorkerBindings<'a> {
 
     pub fn finish(self) -> ApplicationBuilder {
         let env = self.env.clone();
-        #[cfg(feature = "r2-storage")]
-        let disks = self.disks;
-
-        self.application.with_services(move |services| {
+        let application = self.application.with_services(move |services| {
             services.instance(env);
-            #[cfg(feature = "r2-storage")]
-            if !disks.is_empty() {
-                let config = services.config();
-                let filesystems = config.filesystems.clone();
-                let base_path = config.app.base_path.clone();
-                services.singleton(move |_| {
-                    let storage = StorageManager::new(&filesystems, &base_path);
-                    let disks = disks.clone();
-                    async move {
-                        for (name, disk) in disks {
-                            storage.register(name, disk)?;
-                        }
-                        Ok(storage)
-                    }
-                });
+        });
+
+        #[cfg(feature = "r2-storage")]
+        let application = if self.disks.is_empty() {
+            application
+        } else {
+            application.with_providers(|providers| {
+                providers.add(WorkersStorage(self.disks));
+            })
+        };
+
+        application
+    }
+}
+
+#[cfg(feature = "r2-storage")]
+struct WorkersStorage(Vec<(&'static str, Disk)>);
+
+#[cfg(feature = "r2-storage")]
+impl ServiceProvider for WorkersStorage {
+    fn register(&self, services: &mut Registrar) {
+        let config = services.config();
+        let filesystems = config.filesystems.clone();
+        let base_path = config.app.base_path.clone();
+        let disks = self.0.clone();
+
+        services.singleton(move |_| {
+            let storage = StorageManager::new(&filesystems, &base_path);
+            let disks = disks.clone();
+            async move {
+                for (name, disk) in disks {
+                    storage.register(name, disk)?;
+                }
+                Ok(storage)
             }
-        })
+        });
+    }
+
+    async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        // Laravel's synchronous storage facade needs the manager ready after boot.
+        app.resolve::<StorageManager>().await?;
+        Ok(())
     }
 }
