@@ -217,8 +217,9 @@ pub async fn ensure_started(
     input: impl Serialize,
 ) -> Result<()> {
     SendFuture::new(async {
-        let input =
-            serde_wasm_bindgen::to_value(&input).map_err(|error| Error::msg(error.to_string()))?;
+        let input = input
+            .serialize(&Serializer::json_compatible())
+            .map_err(|error| Error::msg(error.to_string()))?;
         JsFuture::from(ensure_workflow(env, binding, id, input).map_err(binding_error)?)
             .await
             .map_err(binding_error)?;
