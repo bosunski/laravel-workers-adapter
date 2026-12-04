@@ -2,6 +2,8 @@
 pub mod bindings;
 #[cfg(all(target_arch = "wasm32", feature = "broadcasting"))]
 pub mod broadcast;
+#[cfg(all(not(target_arch = "wasm32"), feature = "broadcasting"))]
+pub mod broadcast_build;
 #[cfg(all(
     target_arch = "wasm32",
     any(feature = "d1-database", feature = "do-database")

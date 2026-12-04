@@ -64,7 +64,7 @@ In this example, the app provides `configure_for_workers`, which returns its `Ap
 | `do-database` | Use `durable_database::DurableLaravel` to serve Laravel HTTP routes or run trusted RPC handlers on the object's SQLite connection. |
 | `r2-storage` | Use `WorkerBindings::r2_disk` for a named Laravel filesystem disk. |
 | `email` | Register `email::WorkersMail` as a Laravel mail transport and supply an Email Sending binding. Each mailable must have one To recipient and no Cc, Bcc, or provider tags. |
-| `broadcasting` | Use `WorkerBindings::broadcast` for a named Laravel broadcast connection. The app authorizes the socket upgrade and implements the namespace's internal `POST /broadcast` handler. |
+| `broadcasting` | Use `WorkerBindings::broadcast` for a named Laravel broadcast connection. The adapter provides a WebSocket receiver for the bound Durable Object. |
 | `workflows` | Boot a Laravel application in the Workflow entrypoint, then invoke a `#[workflow]` handler with `laravel::workflow::execute` and `workflow::WorkersSteps`. The app creates and addresses Cloudflare runs. |
 | `queues` | Use `WorkerBindings::queue` for the default queue connection and call `queue::consume` with the booted application in the Worker queue event. |
 | `telemetry` | Use `telemetry::WorkersTelemetry` to export request and queue traces to an HTTP/JSON OTLP collector. |
@@ -76,9 +76,22 @@ The Workers transport handles Laravel HTTP client requests with in-memory bodies
 Use `scheduled_event!` to export a Cron callback and `schedule::scheduled(application, event)` to run Laravel's due tasks. The D1 integration also provides `D1Migrations::fetch`, `consume`, and `scheduled` to prepare the schema before dispatch. Scheduled callbacks can inject `schedule::ScheduledAt`.
 
 The broadcast transport supports private and presence channels with an application-supplied prefix.
-Its internal POST body is `{ event, channel, payload, except }`. The Durable Object owns
-subscriptions for the same channel suffix, applies socket exclusion, and tracks presence when the
-application supplies the authorized member identity.
+Enable `broadcasting` on the runtime and build dependencies and call
+`broadcast_build::write_receiver(".broadcast.mjs")` from the Worker build script. Export the
+receiver as the class named in the Wrangler Durable Object binding:
+
+```js
+import { broadcastReceiver } from './.broadcast.mjs';
+
+export const LiveChannel = broadcastReceiver({ presenceEvent: 'room.presence' });
+```
+
+Authorize WebSocket upgrades in your Worker and forward them to the object named by the channel
+suffix. Keep the receiver's `POST /broadcast` endpoint internal to the namespace. The receiver
+uses WebSocket hibernation and delivers Laravel envelopes to connected clients. The optional
+`presenceEvent` emits the number of open connections on join and leave. To use Laravel's socket
+exclusion, provide a `socketId(request)` option that resolves to the trusted socket ID assigned to
+that connection by your application.
 
 Use `Run::step_with` with a repeatable Rust closure and a constant retry delay for Cloudflare
 Workflows. Pass `WorkersSteps::new` a function receiving `(name, config, work)` that calls
