@@ -10,7 +10,7 @@ publish = false
 [features]
 inertia-ssr = ["dep:inertia", "dep:serde", "dep:serde-wasm-bindgen", "dep:serde_json"]
 d1-database = ["dep:sqlx-cloudflare-d1", "laravel-rust/database-d1", "worker/d1"]
-do-database = ["dep:sqlx-cloudflare-do", "laravel-rust/database-do"]
+do-database = ["dep:sqlx-cloudflare-do", "dep:serde", "dep:serde-wasm-bindgen", "dep:wasm-bindgen", "laravel-rust/database-do"]
 r2-storage = []
 email = []
 queues = ["worker/queue"]

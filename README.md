@@ -62,6 +62,58 @@ Workflows. Pass `WorkersSteps::new` a function receiving `(name, config, work)` 
 `Run::wait_for` to `step.waitForEvent`. Cloudflare owns run creation, history, retries, and signal
 delivery. The application sends a signal using its Workflow binding.
 
+## Durable Objects with HTTP and RPC
+
+Enable `do-database` and declare each class with `laravel_workers::durable_object!`.
+The macro creates its HTTP handler, the native RPC exports, and a typed Rust client.
+Each RPC handler runs in the object's Laravel application scope. Put any access checks
+the operation requires in the handler. Arguments and results are serialized with Serde.
+
+```rust
+laravel_workers::durable_object! {
+    pub WorkspaceInbox {
+        binding: "WORKSPACE_INBOXES",
+        connection: "inbox",
+        migrations: migration_catalog,
+        configure: inbox_app,
+        rpc {
+            async fn mark_read(message_id: String) -> laravel::Result<bool> {
+                inbox::mark_read(message_id).await
+            }
+        }
+    }
+}
+```
+
+The configuration function takes `(&worker::Env, &str)` and returns
+`worker::Result<ApplicationBuilder>`. HTTP forwards the request origin to that function.
+RPC supplies `https://durable-object.invalid` as a placeholder, so the app should use a
+configured public URL if an RPC action needs to generate links. To customize HTTP response
+conversion, supply `respond: path_to_function,` after `configure`.
+
+```rust
+let inbox = WorkspaceInbox::stub(&env, workspace_id)?;
+let response = inbox.fetch(request).await?;
+let changed = inbox.mark_read(message_id).await?;
+```
+
+Declare the binding and SQLite class in Wrangler. Export the class from the Worker entry
+point using the generated class helper, which installs the Cloudflare prototype for
+worker-build's Wasm export:
+
+```js
+import { WorkspaceInbox as RustWorkspaceInbox } from './build/worker/shim.mjs';
+
+export const WorkspaceInbox = RustWorkspaceInbox.exposeClass(RustWorkspaceInbox);
+```
+
+The [two-class example](examples/two-durable-objects/) exercises native RPC and Laravel HTTP
+on both classes without a D1 binding. From that directory, run `worker-build --release`
+with worker-build 0.9.0, then `wrangler dev --local --port 8795`. In another terminal run
+`node test.mjs`.
+
+The lower-level `DurableLaravel` API also supports custom Durable Object handler implementations.
+
 Pass the same migration catalog to the Worker application and `DurableLaravel`. Tag an object migration
 with `#[laravel::db::migration(connection = "timeline")]`, using the Laravel connection name you pass
 to `DurableLaravel::new`. The unmarked migrations run on the primary database. Each object runs the

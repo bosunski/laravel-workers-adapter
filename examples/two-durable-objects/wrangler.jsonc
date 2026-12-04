@@ -1,0 +1,14 @@
+{
+    "name": "laravel-two-durable-objects",
+    "main": "entry.mjs",
+    "compatibility_date": "2026-12-04",
+    "durable_objects": {
+        "bindings": [
+            { "name": "INCIDENT_TIMELINES", "class_name": "IncidentTimeline" },
+            { "name": "WORKSPACE_INBOXES", "class_name": "WorkspaceInbox" }
+        ]
+    },
+    "migrations": [
+        { "tag": "v1", "new_sqlite_classes": ["IncidentTimeline", "WorkspaceInbox"] }
+    ]
+}

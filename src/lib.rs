@@ -1,14 +1,12 @@
 #![cfg(target_arch = "wasm32")]
 
+pub mod bindings;
 #[cfg(feature = "broadcasting")]
 pub mod broadcast;
 #[cfg(any(feature = "d1-database", feature = "do-database"))]
 pub mod database;
 #[cfg(feature = "do-database")]
-pub mod durable_database {
-    pub use crate::database::{DurableLaravel, do_connections};
-}
-pub mod bindings;
+pub mod durable_database;
 #[cfg(feature = "email")]
 pub mod email;
 mod http;
