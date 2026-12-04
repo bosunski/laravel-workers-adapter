@@ -96,6 +96,17 @@ macro_rules! durable_object {
                     let stub = env.durable_object($binding)?.get_by_name(name)?;
                     Ok(Stub(::worker::send::SendWrapper::new(stub.into_rpc())))
                 }
+
+                /// Forward a Laravel request to this class's named object.
+                $visibility async fn forward(
+                    name: &str,
+                    request: ::laravel::http::Request,
+                ) -> ::laravel::Result<::laravel::http::Response> {
+                    let env = request.extension::<::worker::Env>()
+                        .ok_or_else(|| ::laravel::Error::msg("Missing Worker environment"))?;
+                    let stub = Self::stub(env, name).map_err($crate::durable_database::laravel_error)?;
+                    stub.forward(request).await
+                }
             }
 
             impl Stub {
@@ -110,6 +121,21 @@ macro_rules! durable_object {
                     let promise = self.0.fetch_with_request(&request)?;
                     let response = ::worker::wasm_bindgen_futures::JsFuture::from(promise).await?;
                     Ok(response.dyn_into::<::worker::web_sys::Response>()?.into())
+                }
+
+                async fn forward(
+                    &self,
+                    request: ::laravel::http::Request,
+                ) -> ::laravel::Result<::laravel::http::Response> {
+                    use $crate::durable_database::laravel_error;
+
+                    ::worker::send::SendFuture::new(async {
+                        let response = self.fetch(request.into_http()).await.map_err(laravel_error)?;
+                        let response = ::worker::HttpResponse::try_from(response).map_err(laravel_error)?;
+                        Ok(::laravel::http::Response::from_http(
+                            response.map(::laravel::axum::body::Body::new),
+                        ))
+                    }).await
                 }
 
                 $(

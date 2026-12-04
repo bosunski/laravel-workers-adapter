@@ -1,0 +1,10 @@
+{
+    "name": "laravel-two-workflows",
+    "main": "entry.mjs",
+    "compatibility_date": "2026-12-04",
+    "workers_dev": false,
+    "workflows": [
+        { "binding": "FOLLOWUP", "name": "laravel-example-followup", "class_name": "Followup" },
+        { "binding": "DIGEST", "name": "laravel-example-digest", "class_name": "SendIncidentDigest" }
+    ]
+}

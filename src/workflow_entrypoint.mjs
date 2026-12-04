@@ -1,6 +1,7 @@
 import { WorkflowEntrypoint } from 'cloudflare:workers';
 
-export function workflowEntrypoint(Worker, { runId } = {}) {
+export function workflowEntrypoint(Worker, { runId, workflow } = {}) {
+    const path = workflow === undefined ? '/' : '/_laravel/workflows/' + encodeURIComponent(workflow);
     return class extends WorkflowEntrypoint {
         async run(event, step) {
             const id = event.instanceId ?? runId?.(event.payload);
@@ -20,7 +21,7 @@ export function workflowEntrypoint(Worker, { runId } = {}) {
                 __laravelWorkflowStep: runStep,
                 __laravelWorkflowWait: waitForEvent,
             });
-            const response = await worker.fetch(new Request('https://workflow.internal/', {
+            const response = await worker.fetch(new Request('https://workflow.internal' + path, {
                 method: 'POST',
                 body: JSON.stringify({
                     id,
@@ -30,6 +31,9 @@ export function workflowEntrypoint(Worker, { runId } = {}) {
             }));
             if (!response.ok) {
                 throw new Error(await response.text());
+            }
+            if (response.status !== 204) {
+                return await response.json();
             }
         }
     };

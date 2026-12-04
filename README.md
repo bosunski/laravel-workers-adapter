@@ -84,15 +84,34 @@ Use `Run::step_with` with a repeatable Rust closure and a constant retry delay f
 Workflows. Pass `WorkersSteps::new` a function receiving `(name, config, work)` that calls
 `step.do(name, config, ({ attempt }) => work(attempt))`. Supply `WorkersSteps::with_wait` to map
 `Run::wait_for` to `step.waitForEvent`. Cloudflare owns run creation, history, retries, and signal
-delivery. Enable `workflows` on the runtime and build dependencies to package
-the Workflow entry point. Call `workflow_build::write_entrypoint(".workflow.mjs")`
-from the Worker build script and export `workflowEntrypoint(Worker)` from the
-Worker's JavaScript entry point. In Rust, dispatch an invocation detected by
-`workflow::Invocation::from_env` to the app's Laravel workflow. Use
-`workflow::ensure_started` and `workflow::signal` to start the named instance
-and deliver application events. Supply a Laravel run ID when starting a Workflow
-that uses this adapter. When the runtime does not expose an instance ID, pass a
-`runId` function to the entry point factory to read it from the payload.
+delivery. Enable `workflows` on the runtime and build dependencies and call
+`workflow_build::write_entrypoint(".workflow.mjs")` from the Worker build script.
+
+Register each workflow in a plain Laravel route file:
+
+```rust
+routing.routes(|route| {
+    laravel_workers::workflow::register::<Followup>(route);
+    laravel_workers::workflow::register::<SendIncidentDigest>(route);
+});
+```
+
+Export a Cloudflare entry point for each Wrangler Workflow binding. Pass the
+name from the corresponding Laravel `#[workflow(name = "...")]` declaration:
+
+```js
+export const Followup = workflowEntrypoint(Worker, { workflow: 'incidents.followup' });
+export const SendIncidentDigest = workflowEntrypoint(Worker, { workflow: 'incidents.digest' });
+```
+
+The generated entry point calls the registered Laravel route internally with
+Cloudflare's step and wait callbacks. Normal HTTP requests to these routes
+receive a 404. Use `workflow::ensure_started` and `workflow::signal` to start a
+run or deliver an event. Supply a Laravel run ID when starting a Workflow. If
+the event lacks an instance ID, pass a `runId` function to read it from the
+payload. The [two-workflow example](examples/two-workflows/) includes both
+registrations and a local test.
+
 
 ## Durable Objects with HTTP and RPC
 
@@ -143,6 +162,12 @@ The [two-class example](examples/two-durable-objects/) exercises native RPC and 
 on both classes without a D1 binding. From that directory, run `worker-build --release`
 with worker-build 0.9.0, then `wrangler dev --local --port 8795`. In another terminal run
 `node test.mjs`.
+
+When Laravel handles the public routing, mount the object routes in a plain
+route file with forwarding middleware. Extract the Laravel route parameter,
+and call the generated `Class::forward(name, request)`.
+Register the same route definitions as web routes inside the object so its
+Laravel app applies the session and CSRF middleware.
 
 The lower-level `DurableLaravel` API also supports custom Durable Object handler implementations.
 

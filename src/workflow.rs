@@ -175,23 +175,10 @@ impl Invocation {
         T: serde::de::DeserializeOwned,
         W: laravel::workflow::Workflow,
     {
-        #[derive(serde::Deserialize)]
-        struct Input<T> {
-            id: String,
-            timestamp: i64,
-            payload: T,
-        }
-
-        let body = laravel::axum::body::to_bytes(
-            laravel::axum::body::Body::new(request.into_body()),
-            1024 * 1024,
-        )
-        .await
-        .map_err(crate::worker_error)?;
-        let input: Input<T> = serde_json::from_slice(&body).map_err(crate::worker_error)?;
-        let timestamp = laravel::time::Timestamp::from_millisecond(input.timestamp)
+        let input = decode_input(laravel::axum::body::Body::new(request.into_body()))
+            .await
             .map_err(crate::worker_error)?;
-        let id = input.id.parse().map_err(crate::worker_error)?;
+        let (id, timestamp) = input.run_metadata().map_err(crate::worker_error)?;
         let workflow = workflow(input.payload);
 
         app.scope(async || {
@@ -207,6 +194,65 @@ impl Invocation {
         .map_err(crate::worker_error)?;
         worker::Response::empty().map(|response| response.with_status(204))
     }
+}
+
+/// Register a Cloudflare entry point for a Laravel workflow. Use this in a plain
+/// Laravel route file and pass `W::NAME` to the JavaScript entry point factory.
+pub fn register<W: laravel::workflow::Workflow>(route: &mut laravel::routing::Router) {
+    let name = String::from(worker::js_sys::encode_uri_component(W::NAME));
+    route.post(&format!("/_laravel/workflows/{name}"), handle::<W>);
+}
+
+async fn handle<W: laravel::workflow::Workflow>(
+    request: laravel::http::Request,
+) -> Result<laravel::axum::Json<W::Output>> {
+    let env = request
+        .extension::<worker::Env>()
+        .ok_or_else(|| laravel::abort(404))?;
+    let invocation = Invocation::from_env(env)
+        .map_err(|error| Error::msg(error.to_string()))?
+        .ok_or_else(|| laravel::abort(404))?;
+
+    let input = decode_input(request.into_http().into_body()).await?;
+    let (id, timestamp) = input.run_metadata()?;
+    let workflow = W::__restore(input.payload).await?;
+
+    let output = SendFuture::new(laravel::workflow::execute(
+        workflow,
+        id,
+        timestamp,
+        std::sync::Arc::new(invocation.0),
+    ))
+    .await?;
+    Ok(laravel::axum::Json(output))
+}
+
+#[derive(serde::Deserialize)]
+struct Input<T> {
+    id: String,
+    timestamp: i64,
+    payload: T,
+}
+
+impl<T> Input<T> {
+    fn run_metadata(&self) -> Result<(laravel::workflow::RunId, laravel::time::Timestamp)> {
+        let id = self
+            .id
+            .parse::<laravel::workflow::RunId>()
+            .map_err(|error| Error::msg(error.to_string()))?;
+        let timestamp = laravel::time::Timestamp::from_millisecond(self.timestamp)
+            .map_err(|error| Error::msg(error.to_string()))?;
+        Ok((id, timestamp))
+    }
+}
+
+async fn decode_input<T: serde::de::DeserializeOwned>(
+    body: laravel::axum::body::Body,
+) -> Result<Input<T>> {
+    let bytes = laravel::axum::body::to_bytes(body, 1024 * 1024)
+        .await
+        .map_err(|error| Error::msg(error.to_string()))?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Start the named instance, accepting an existing instance with the same ID.
