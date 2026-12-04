@@ -99,7 +99,13 @@ macro_rules! durable_object {
             }
 
             impl Stub {
-                $visibility async fn fetch(&self, request: ::worker::Request) -> ::worker::Result<::worker::Response> {
+                $visibility async fn fetch(
+                    &self,
+                    request: impl TryInto<::worker::Request, Error: ::std::fmt::Display>,
+                ) -> ::worker::Result<::worker::Response> {
+                    let request = request.try_into().map_err(|error| {
+                        ::worker::Error::RustError(error.to_string())
+                    })?;
                     let request = ::worker::web_sys::Request::try_from(request)?;
                     let promise = self.0.fetch_with_request(&request)?;
                     let response = ::worker::wasm_bindgen_futures::JsFuture::from(promise).await?;

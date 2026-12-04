@@ -12,6 +12,7 @@ pub fn configure(
     let key = env.secret("APP_KEY")?.to_string();
     let variables = [
         ("APP_ENV", "production"),
+        ("APP_NAME", "Laravel"),
         ("APP_URL", origin),
         ("INERTIA_SSR", "true"),
         ("CACHE_STORE", "memory"),
@@ -30,13 +31,18 @@ pub fn configure(
     )))
 }
 
+/// Extract the origin carried by an incoming Worker request.
+pub fn request_origin(request: &HttpRequest) -> worker::Result<String> {
+    let url = worker::Url::parse(&request.uri().to_string()).map_err(crate::worker_error)?;
+    Ok(url.origin().ascii_serialization())
+}
+
 /// Run the starter's Laravel application for an incoming Worker request.
 pub async fn fetch(
     app: ApplicationBuilder,
     request: HttpRequest,
     env: Env,
 ) -> worker::Result<laravel::axum::response::Response> {
-    let url = worker::Url::parse(&request.uri().to_string()).map_err(crate::worker_error)?;
-    let app = configure(app, &env, &url.origin().ascii_serialization())?;
+    let app = configure(app, &env, &request_origin(&request)?)?;
     crate::fetch(app, request, env).await
 }
