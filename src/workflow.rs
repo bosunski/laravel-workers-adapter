@@ -200,7 +200,9 @@ impl Invocation {
 /// Laravel route file and pass `W::NAME` to the JavaScript entry point factory.
 pub fn register<W: laravel::workflow::Workflow>(route: &mut laravel::routing::Router) {
     let name = String::from(worker::js_sys::encode_uri_component(W::NAME));
-    route.post(&format!("/_laravel/workflows/{name}"), handle::<W>);
+    route
+        .post(&format!("/_laravel/workflows/{name}"), handle::<W>)
+        .middleware(laravel::http::middleware::Timeout::none());
 }
 
 async fn handle<W: laravel::workflow::Workflow>(
