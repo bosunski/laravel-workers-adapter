@@ -163,14 +163,14 @@ async fn dev(#[arg(long, default_value_t = 8787)] port: u16) -> Result<u8> {
 
     let status = Command::new("npx")
         .env("PATH", &path)
-        .current_dir(root)
+        .current_dir(root.join("workers"))
         .args([
             "--yes",
             "wrangler@4.170.0",
             "dev",
             "--local",
             "--config",
-            "workers/wrangler.jsonc",
+            "wrangler.jsonc",
             "--port",
         ])
         .arg(port.to_string())
