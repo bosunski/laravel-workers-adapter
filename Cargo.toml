@@ -8,6 +8,7 @@ repository = "https://github.com/bosunski/laravel-workers-adapter"
 publish = false
 
 [features]
+commands = ["dep:laravel-native", "dep:toml", "dep:serde_json"]
 entrypoint-build = ["dep:serde_json"]
 inertia-ssr = ["dep:inertia", "dep:serde", "dep:serde-wasm-bindgen", "dep:serde_json", "dep:wasm-bindgen"]
 vite = ["dep:minijinja", "dep:serde_json", "laravel-rust/minijinja"]
@@ -22,6 +23,8 @@ telemetry = ["dep:http-body", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep
 workflows = ["dep:serde", "dep:serde_json", "dep:serde-wasm-bindgen", "dep:wasm-bindgen"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+laravel-native = { package = "laravel-rust", version = "=0.2.0", default-features = false, optional = true }
+toml = { version = "1", optional = true }
 laravel-vite-rust = { version = "=0.1.1", optional = true }
 serde_json = { version = "1", optional = true }
 
@@ -36,7 +39,7 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["trace", "gen-tonic-messages", "with-serde"], optional = true }
 tracing = { version = "0.1", optional = true }
 inertia = { package = "inertia-laravel-rust", version = "0.1.1", default-features = false, optional = true }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "5ae8d158242c8cb9084e08940c39d7cdacee8d14", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "ce109f43c09ffdf7d400b7d39acf73469304629b", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
 serde-wasm-bindgen = { version = "0.6", optional = true }
 serde_json = { version = "1", optional = true }

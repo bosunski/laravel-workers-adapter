@@ -2,14 +2,41 @@
 
 `laravel-workers` boots an application's existing Laravel configuration, dispatches incoming Worker requests to the Laravel router, and installs Workers Fetch for Laravel's outbound HTTP client. The app supplies its Worker entry point, Wrangler configuration, and application settings.
 
-## Try the source preview
+## Add Workers to an existing app
+
+On the native side, use Laravel Rust 0.2.0 and add this crate with the
+`commands` feature. Register its provider in your existing application builder:
+
+```rust
+.with_providers(|providers| {
+    providers.add(laravel_workers::WorkersCommands);
+})
+```
+
+```sh
+laravel workers:doctor
+laravel workers:setup --name my-app --dry-run
+laravel workers:setup --name my-app
+laravel workers:dev
+```
+
+The commands target apps with a Cargo manifest and an exported `configure()`.
+Setup proposes a Worker manifest, Wrangler config, and an entry that calls the
+existing Laravel builder. It preserves files already present. Enable optional
+adapter features with `--adapter-features`, such as `r2-storage`. Review the
+Worker manifest for native-only dependencies and configure your own bindings.
+
+`workers:dev` runs Wrangler locally, with a persistent local session key.
+Wrangler builds the app from `workers/Cargo.toml` when you start or edit it.
+
+## Manual Worker setup
 
 Add the adapter and the matching Laravel Rust revision to your Worker's `Cargo.toml`:
 
 ```toml
 [dependencies]
 laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter" }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "5ae8d158242c8cb9084e08940c39d7cdacee8d14", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "ce109f43c09ffdf7d400b7d39acf73469304629b", default-features = false }
 worker = { version = "=0.9.0", features = ["http"] }
 ```
 
@@ -42,10 +69,11 @@ Wrangler static assets. Set `APP_KEY` as a Worker secret. The starter can use
 `APP_URL` to set the application's public URL and `INERTIA_SSR=false` to turn
 off server rendering.
 
-With Inertia React and Vite 8, add the `laravel-workers-vite` package from this
+With Inertia and Vite 8, add the `laravel-workers-vite` package from this
 Git repository at the same revision as the Rust adapter. In the Vite config,
 replace the `inertia()` plugin entry with `workersInertia(mode)` imported from
-`laravel-workers-vite`. Keep the app's other plugins in place. The
+`laravel-workers-vite`. Pass `"vue"` or `"svelte"` as the second argument for those renderers.
+Keep the app's other plugins in place. The
 `vite build --ssr --mode workers-ssr` build writes `workers/.ssr/render.mjs`,
 which the Rust helper loads. Native builds use the standard Inertia plugin.
 
@@ -219,7 +247,7 @@ Laravel statements as one atomic operation on D1 or Durable Object SQLite.
 
 For D1 sessions, use `WorkerBindings::database_sessions` with your Laravel D1 connection name. Use Laravel's migration runner to install the `sessions` schema.
 On the current framework revision, create the schema in a `MigrationPlan` since the
-`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/5ae8d158242c8cb9084e08940c39d7cdacee8d14/docs/session.md#the-database-session-table)
+`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/ce109f43c09ffdf7d400b7d39acf73469304629b/docs/session.md#the-database-session-table)
 
 Cloudflare D1 rejects Laravel's `begin()` and `transaction()` calls with a D1-specific error.
 Use `execute_atomic_batch` when you can prepare all statements up front. If a write depends on

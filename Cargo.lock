@@ -1714,8 +1714,75 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0055cdf3fe891b3b74e60b7c5aad4964dbe264320c6a6bf88e248718f42d33f"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "bcrypt",
+ "bytes",
+ "clap",
+ "comfy-table",
+ "console",
+ "cookie",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "hmac",
+ "http",
+ "http-body",
+ "http-body-util",
+ "inventory",
+ "jiff 1.1.0",
+ "laravel-rust-cache 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-client 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-console 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-core 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-database 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-database-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-events 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-feature 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-http 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-http-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-notifications 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-queue 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-queue-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-redis 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-schedule 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-validation-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-workflow 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-vite-rust",
+ "log",
+ "percent-encoding",
+ "regex",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha1",
+ "sha2 0.11.3",
+ "shlex",
+ "signal-hook",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-appender",
+ "tracing-log",
+ "tracing-subscriber",
+ "ulid",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "laravel-rust"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
 dependencies = [
  "anyhow",
  "axum",
@@ -1736,25 +1803,25 @@ dependencies = [
  "http-body-util",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-cache",
- "laravel-rust-client",
- "laravel-rust-console",
- "laravel-rust-core",
- "laravel-rust-database",
- "laravel-rust-database-macros",
- "laravel-rust-events",
- "laravel-rust-feature",
- "laravel-rust-http",
- "laravel-rust-http-macros",
- "laravel-rust-macros",
+ "laravel-rust-cache 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-client 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-console 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-core 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-database 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-database-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-events 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-feature 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-http 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-http-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "laravel-rust-model-macros",
- "laravel-rust-notifications",
- "laravel-rust-queue",
- "laravel-rust-queue-macros",
- "laravel-rust-redis",
- "laravel-rust-schedule",
- "laravel-rust-validation-macros",
- "laravel-rust-workflow",
+ "laravel-rust-notifications 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-queue 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-queue-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-redis 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-schedule 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-validation-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-workflow 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "laravel-vite-rust",
  "log",
  "minijinja",
@@ -1788,16 +1855,37 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-cache"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b798ef2f522849597d97cd1e9a981fa8de61f35bcce22aaa191f8b5a687b58de"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hex",
  "http",
  "jiff 1.1.0",
- "laravel-rust-core",
- "laravel-rust-redis",
+ "laravel-rust-core 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-redis 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "laravel-rust-cache"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "http",
+ "jiff 1.1.0",
+ "laravel-rust-core 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-redis 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -1808,8 +1896,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-client"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8a953bfcf1395fd5bacf29b51d6a8b2b52d4478843f9f02ac92ffc11c365808"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1817,7 +1906,32 @@ dependencies = [
  "http",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-core",
+ "laravel-rust-core 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "mime_guess",
+ "percent-encoding",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "laravel-rust-client"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "http",
+ "inventory",
+ "jiff 1.1.0",
+ "laravel-rust-core 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "mime_guess",
  "percent-encoding",
  "reqwest",
@@ -1834,8 +1948,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-console"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1468698a41ffd92999abceda683244d026945c9d5eb7ff98fe4962a7aec11a8d"
 dependencies = [
  "clap",
  "cliclack",
@@ -1846,8 +1961,31 @@ dependencies = [
  "http",
  "indexmap",
  "inventory",
- "laravel-rust-core",
- "laravel-rust-macros",
+ "laravel-rust-core 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "log",
+ "signal-hook",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "laravel-rust-console"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "clap",
+ "cliclack",
+ "comfy-table",
+ "console",
+ "futures-util",
+ "hex",
+ "http",
+ "indexmap",
+ "inventory",
+ "laravel-rust-core 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "log",
  "signal-hook",
  "thiserror",
@@ -1857,8 +1995,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-core"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ada8a570ddeed2b13179d967040536f62f4fa0301a31882d47f08213330beb99"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1884,7 +2023,54 @@ dependencies = [
  "indexmap",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-macros",
+ "laravel-rust-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "log",
+ "pluralizer",
+ "regex",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ulid",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "laravel-rust-core"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "anyhow",
+ "async-stream",
+ "axum-core",
+ "backtrace",
+ "base64 0.23.1",
+ "bcrypt",
+ "bigdecimal",
+ "bytes",
+ "cbc",
+ "cookie",
+ "deunicode",
+ "dotenvy",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "hmac",
+ "http",
+ "http-body",
+ "idna",
+ "indexmap",
+ "inventory",
+ "jiff 1.1.0",
+ "laravel-rust-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "log",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -1911,8 +2097,37 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-database"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "891d1f329ffaf0adcb9a1a97ec791eb5c4ecdb59a802e1964e52871c26568f37"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "bigdecimal",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "http",
+ "inventory",
+ "jiff 1.1.0",
+ "laravel-rust-core 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-database-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "ulid",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "laravel-rust-database"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1925,8 +2140,8 @@ dependencies = [
  "http",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-core",
- "laravel-rust-database-macros",
+ "laravel-rust-core 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-database-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "percent-encoding",
  "regex",
  "serde",
@@ -1947,10 +2162,22 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-database-macros"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03319fa0b6ad728debce0659cc01bbaac9c133f8fe896bfc791e2ab518822dae"
 dependencies = [
- "laravel-rust-macro-support",
+ "laravel-rust-macro-support 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "laravel-rust-database-macros"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "laravel-rust-macro-support 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -1958,19 +2185,41 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-events"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d0164ffd659961a8c2574862b37e724bb92d15bb97b39ba17db3fed4d698f52"
 dependencies = [
  "anyhow",
  "futures-util",
  "hex",
  "hmac",
  "inventory",
- "laravel-rust-core",
- "laravel-rust-database",
- "laravel-rust-http",
- "laravel-rust-queue",
- "laravel-rust-queue-macros",
+ "laravel-rust-core 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-database 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-http 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-queue 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-queue-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "md-5",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "laravel-rust-events"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "hex",
+ "hmac",
+ "inventory",
+ "laravel-rust-core 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-database 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-http 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-queue 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-queue-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "md-5",
  "serde",
  "serde_json",
@@ -1979,17 +2228,37 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-feature"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc5647fb1bf8293c7ccc4b2558269b926f991affae18697ae0d7a6fd6317faa3"
 dependencies = [
  "anyhow",
  "axum",
  "futures-util",
  "inventory",
- "laravel-rust-core",
- "laravel-rust-database",
- "laravel-rust-http",
- "laravel-rust-macros",
+ "laravel-rust-core 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-database 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-http 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "serde",
+ "serde_json",
+ "tower",
+ "tracing",
+]
+
+[[package]]
+name = "laravel-rust-feature"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures-util",
+ "inventory",
+ "laravel-rust-core 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-database 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-http 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "serde",
  "serde_json",
  "tower",
@@ -1998,8 +2267,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-http"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf496a29cee2b9cb962044d0f9ce33d09706bc55697e03c2047b4381ddec5a2d"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2024,12 +2294,72 @@ dependencies = [
  "inventory",
  "ipnet",
  "jiff 1.1.0",
- "laravel-rust-cache",
- "laravel-rust-client",
- "laravel-rust-core",
- "laravel-rust-http-macros",
- "laravel-rust-macros",
- "laravel-rust-redis",
+ "laravel-rust-cache 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-client 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-core 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-http-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-redis 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-vite-rust",
+ "matchit 0.8.4",
+ "mime_guess",
+ "multer",
+ "num-bigint 0.5.1",
+ "percent-encoding",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha1",
+ "sha2 0.11.3",
+ "subtle",
+ "sync_wrapper",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+ "ulid",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "laravel-rust-http"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "axum",
+ "backtrace",
+ "base64 0.23.1",
+ "bytes",
+ "cap-std",
+ "cookie",
+ "deunicode",
+ "email_address",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "hmac",
+ "http",
+ "http-body",
+ "http-body-util",
+ "idna",
+ "indexmap",
+ "infer",
+ "inventory",
+ "ipnet",
+ "jiff 1.1.0",
+ "laravel-rust-cache 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-client 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-core 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-http-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-redis 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "laravel-vite-rust",
  "matchit 0.8.4",
  "mime_guess",
@@ -2059,10 +2389,22 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-http-macros"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22fb4b0a4c2211d22c0f5b10b1ddac656185f0d9fe55b7657fa9617398f2a9ab"
 dependencies = [
- "laravel-rust-macro-support",
+ "laravel-rust-macro-support 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "laravel-rust-http-macros"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "laravel-rust-macro-support 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2070,8 +2412,19 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-macro-support"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72bf667e8ba3a1b75901b5fa971d823fcfad2bd68da998dfedd6612215b1bb4b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "laravel-rust-macro-support"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2080,10 +2433,22 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-macros"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b937fd944410942a89ac2cc4303cc68d6084a9ea8a3e42b876ca0fb51cd6916b"
 dependencies = [
- "laravel-rust-macro-support",
+ "laravel-rust-macro-support 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "laravel-rust-macros"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "laravel-rust-macro-support 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2091,10 +2456,10 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-model-macros"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
 dependencies = [
- "laravel-rust-macro-support",
+ "laravel-rust-macro-support 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "pluralizer",
  "proc-macro2",
  "quote",
@@ -2103,8 +2468,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-notifications"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd8f6afdb475492d69bcb125482a732dbabbf0a485400f1ccc5bebf9ad197904"
 dependencies = [
  "anyhow",
  "axum",
@@ -2113,10 +2479,37 @@ dependencies = [
  "futures-util",
  "hmac",
  "inventory",
- "laravel-rust-core",
- "laravel-rust-http",
- "laravel-rust-queue",
- "laravel-rust-queue-macros",
+ "laravel-rust-core 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-http 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-queue 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-queue-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "mail-builder",
+ "mime_guess",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "laravel-rust-notifications"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "hmac",
+ "inventory",
+ "laravel-rust-core 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-http 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-queue 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-queue-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "mail-builder",
  "mime_guess",
  "percent-encoding",
@@ -2130,21 +2523,49 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-queue"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af9a0fc82202f27f7f8d1a603394f42f6c95be48aca3c9d58969238623a50b57"
 dependencies = [
  "clap",
  "comfy-table",
  "futures-util",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-cache",
- "laravel-rust-client",
- "laravel-rust-console",
- "laravel-rust-core",
- "laravel-rust-database",
- "laravel-rust-queue-macros",
- "laravel-rust-redis",
+ "laravel-rust-cache 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-client 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-console 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-core 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-database 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-queue-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-redis 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "laravel-rust-queue"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "clap",
+ "comfy-table",
+ "futures-util",
+ "inventory",
+ "jiff 1.1.0",
+ "laravel-rust-cache 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-client 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-console 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-core 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-database 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-queue-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-redis 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "reqwest",
  "serde",
  "serde_json",
@@ -2157,10 +2578,22 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-queue-macros"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "212ff930d6bc934754c63278a1d370c232b98cbd8e233fc21d0acfcb586113c5"
 dependencies = [
- "laravel-rust-macro-support",
+ "laravel-rust-macro-support 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "laravel-rust-queue-macros"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "laravel-rust-macro-support 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2168,12 +2601,27 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-redis"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfdb025b186011de6e464bd78cd62a4da02da699e647ed5b94bd4c6938521bf2"
 dependencies = [
  "futures-util",
  "inventory",
- "laravel-rust-core",
+ "laravel-rust-core 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "laravel-rust-redis"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "futures-util",
+ "inventory",
+ "laravel-rust-core 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "serde",
  "serde_json",
  "tokio",
@@ -2182,8 +2630,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-schedule"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60bac8069947e63e46f2553d0eac48c4f2329feaaf4be2b5f14e1892c93a4575"
 dependencies = [
  "bytes",
  "clap",
@@ -2193,12 +2642,40 @@ dependencies = [
  "hex",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-cache",
- "laravel-rust-console",
- "laravel-rust-core",
- "laravel-rust-events",
- "laravel-rust-macros",
- "laravel-rust-queue",
+ "laravel-rust-cache 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-console 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-core 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-events 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-queue 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "shlex",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "laravel-rust-schedule"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "bytes",
+ "clap",
+ "comfy-table",
+ "cronexpr",
+ "futures-util",
+ "hex",
+ "inventory",
+ "jiff 1.1.0",
+ "laravel-rust-cache 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-console 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-core 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-events 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-queue 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "libc",
  "serde",
  "serde_json",
@@ -2210,11 +2687,25 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-validation-macros"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f4b3091f51509f119a0b7b20037092b274dd4c9d5407642ff87470fe9898018"
 dependencies = [
  "jiff 1.1.0",
- "laravel-rust-macro-support",
+ "laravel-rust-macro-support 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "laravel-rust-validation-macros"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "jiff 1.1.0",
+ "laravel-rust-macro-support 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "proc-macro2",
  "quote",
  "regex",
@@ -2223,8 +2714,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-workflow"
-version = "0.1.3"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=5ae8d158242c8cb9084e08940c39d7cdacee8d14#5ae8d158242c8cb9084e08940c39d7cdacee8d14"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49d5a43d60a8c6f057e736e5b2d2f936440fc9b83d9aeea1aa3de02bd41c4a31"
 dependencies = [
  "axum",
  "clap",
@@ -2233,12 +2725,40 @@ dependencies = [
  "http",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-console",
- "laravel-rust-core",
- "laravel-rust-database",
- "laravel-rust-http",
- "laravel-rust-queue",
- "laravel-rust-queue-macros",
+ "laravel-rust-console 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-core 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-database 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-http 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-queue 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust-queue-macros 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "laravel-rust-workflow"
+version = "0.2.0"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b#ce109f43c09ffdf7d400b7d39acf73469304629b"
+dependencies = [
+ "axum",
+ "clap",
+ "comfy-table",
+ "futures-util",
+ "http",
+ "inventory",
+ "jiff 1.1.0",
+ "laravel-rust-console 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-core 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-database 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-http 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-queue 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
+ "laravel-rust-queue-macros 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -2273,7 +2793,8 @@ dependencies = [
  "http",
  "http-body",
  "inertia-laravel-rust",
- "laravel-rust",
+ "laravel-rust 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-rust 0.2.0 (git+https://github.com/bosunski/rust-framework.git?rev=ce109f43c09ffdf7d400b7d39acf73469304629b)",
  "laravel-vite-rust",
  "minijinja",
  "opentelemetry",
@@ -2284,6 +2805,7 @@ dependencies = [
  "serde_json",
  "sqlx-cloudflare-d1",
  "sqlx-cloudflare-do",
+ "toml",
  "tower-service",
  "tracing",
  "wasm-bindgen",
@@ -2461,9 +2983,9 @@ dependencies = [
 
 [[package]]
 name = "multer"
-version = "3.1.0"
+version = "4.0.0-rc.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
+checksum = "070cf84b7d8269407e0a30cc0b283cbc4c1f1ff9b151689640b75bb983ebaaaa"
 dependencies = [
  "bytes",
  "encoding_rs",
@@ -3224,6 +3746,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "serde_urlencoded"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3856,6 +4387,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow",
+]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4478,6 +5048,12 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "winx"

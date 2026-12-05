@@ -1,5 +1,9 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod build;
+#[cfg(all(not(target_arch = "wasm32"), feature = "commands"))]
+mod commands;
+#[cfg(all(not(target_arch = "wasm32"), feature = "commands"))]
+extern crate laravel_native as laravel;
 #[cfg(target_arch = "wasm32")]
 mod runtime;
 
@@ -11,6 +15,9 @@ pub use build::entrypoint as entrypoint_build;
 pub use build::vite as vite_build;
 #[cfg(all(not(target_arch = "wasm32"), feature = "workflows"))]
 pub use build::workflow as workflow_build;
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "commands"))]
+pub use commands::WorkersCommands;
 
 #[cfg(target_arch = "wasm32")]
 pub use runtime::*;

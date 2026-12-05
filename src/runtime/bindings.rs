@@ -1,10 +1,12 @@
-use laravel::foundation::ApplicationBuilder;
+use laravel::{
+    container::Registrar,
+    foundation::{ApplicationBuilder, ServiceProvider},
+};
 use worker::Env;
 
 #[cfg(feature = "r2-storage")]
 use laravel::{
-    container::{Container, Registrar},
-    foundation::ServiceProvider,
+    container::Container,
     storage::{Disk, StorageManager},
 };
 
@@ -129,34 +131,61 @@ impl<'a> WorkerBindings<'a> {
     }
 
     pub fn finish(self) -> ApplicationBuilder {
-        let env = self.env.clone();
-        let application = self.application.with_services(move |services| {
-            services.instance(env);
-        });
-
-        #[cfg(feature = "r2-storage")]
-        let application = if self.disks.is_empty() {
-            application
-        } else {
-            application.with_providers(|providers| {
-                providers.add(WorkersStorage(self.disks));
-            })
+        let provider = WorkersServiceProvider {
+            env: self.env.clone(),
+            #[cfg(feature = "r2-storage")]
+            disks: self.disks,
         };
+        self.application.with_providers(|providers| {
+            providers.add(provider);
+        })
+    }
+}
 
-        application
+/// Registers the per-invocation Workers environment in Laravel's container.
+pub struct WorkersServiceProvider {
+    env: Env,
+    #[cfg(feature = "r2-storage")]
+    disks: Vec<(&'static str, Disk)>,
+}
+
+impl WorkersServiceProvider {
+    pub fn new(env: Env) -> Self {
+        Self {
+            env,
+            #[cfg(feature = "r2-storage")]
+            disks: Vec::new(),
+        }
+    }
+}
+
+impl ServiceProvider for WorkersServiceProvider {
+    fn register(&self, services: &mut Registrar) {
+        services.instance(self.env.clone());
+        #[cfg(feature = "r2-storage")]
+        self.register_storage(services);
+    }
+
+    #[cfg(feature = "r2-storage")]
+    async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        if !self.disks.is_empty() {
+            app.resolve::<StorageManager>().await?;
+        }
+        Ok(())
     }
 }
 
 #[cfg(feature = "r2-storage")]
-struct WorkersStorage(Vec<(&'static str, Disk)>);
+impl WorkersServiceProvider {
+    fn register_storage(&self, services: &mut Registrar) {
+        if self.disks.is_empty() {
+            return;
+        }
 
-#[cfg(feature = "r2-storage")]
-impl ServiceProvider for WorkersStorage {
-    fn register(&self, services: &mut Registrar) {
         let config = services.config();
         let filesystems = config.filesystems.clone();
         let base_path = config.app.base_path.clone();
-        let disks = self.0.clone();
+        let disks = self.disks.clone();
 
         services.singleton(move |_| {
             let storage = StorageManager::new(&filesystems, &base_path);
@@ -168,11 +197,5 @@ impl ServiceProvider for WorkersStorage {
                 Ok(storage)
             }
         });
-    }
-
-    async fn boot(&self, app: &Container) -> laravel::Result<()> {
-        // Laravel's synchronous storage facade needs the manager ready after boot.
-        app.resolve::<StorageManager>().await?;
-        Ok(())
     }
 }

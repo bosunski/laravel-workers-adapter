@@ -1,7 +1,7 @@
 use laravel::{
     Application,
     config::Env as LaravelEnv,
-    db::{Migrations, migrations, table, values},
+    db::{migrations, table, values},
     foundation::ApplicationBuilder,
 };
 use worker::{Context, Env, Method, Request, Response, event};
@@ -42,9 +42,7 @@ laravel_workers::durable_object! {
     }
 }
 
-fn migration_catalog() -> Migrations {
-    migrations!("migrations")
-}
+migrations!(fn migration_catalog = "migrations");
 
 fn application(origin: &str) -> ApplicationBuilder {
     Application::configure().replace_env(LaravelEnv::from_iter([

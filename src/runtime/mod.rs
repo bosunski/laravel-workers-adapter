@@ -26,7 +26,7 @@ pub mod queue {
 pub mod durable_database {
     pub use super::database::durable::*;
 }
-pub use bindings::WorkerBindings;
+pub use bindings::{WorkerBindings, WorkersServiceProvider};
 #[cfg(feature = "email")]
 pub use drivers::email;
 pub use drivers::http::WorkersFetch;
@@ -36,5 +36,6 @@ pub use events::schedule;
 #[cfg(feature = "workflows")]
 pub use events::workflow;
 pub use http::incoming::{dispatch, fetch};
+pub use http::websocket;
 #[cfg(any(feature = "inertia-ssr", feature = "vite"))]
 pub use views::*;

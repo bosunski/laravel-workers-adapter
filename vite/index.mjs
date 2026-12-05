@@ -1,15 +1,23 @@
 import inertia from '@inertiajs/vite';
 
+const renderers = {
+    react: { package: '@inertiajs/react', extensions: ['.tsx', '.jsx'], extractDefault: true, module: 'react-dom/server', render: 'renderToString' },
+    vue: { package: '@inertiajs/vue3', extensions: ['.vue'], extractDefault: true, module: 'vue/server-renderer', render: 'renderToString' },
+    svelte: { package: '@inertiajs/svelte', extensions: ['.svelte'], extractDefault: false, module: 'svelte/server', render: 'render' },
+};
+
 /**
  * Use the normal Inertia plugin in native builds and a Wasm-callable renderer in Workers builds.
  * @param {string} mode
+ * @param {keyof typeof renderers} framework
  * @returns {import('vite').PluginOption}
  */
-export function workersInertia(mode) {
+export function workersInertia(mode, framework = 'react') {
     if (mode !== 'workers-ssr') {
         return inertia();
     }
 
+    const renderer = renderers[framework];
     return [
         {
             name: 'laravel-workers:ssr',
@@ -29,15 +37,15 @@ export function workersInertia(mode) {
         },
         inertia({
             frameworks: {
-                package: '@inertiajs/react',
-                extensions: ['.tsx', '.jsx'],
-                extractDefault: true,
+                package: renderer.package,
+                extensions: renderer.extensions,
+                extractDefault: renderer.extractDefault,
                 ssr: (configure) => `
-                    import { renderToString } from 'react-dom/server';
+                    import { ${renderer.render} as renderHtml } from '${renderer.module}';
                     const renderer = ${configure};
                     export async function renderPage(page) {
                         const render = await renderer;
-                        return render(page, renderToString);
+                        return render(page, renderHtml);
                     }
                 `,
             },

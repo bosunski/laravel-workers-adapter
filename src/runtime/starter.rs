@@ -9,6 +9,17 @@ pub fn configure(
     env: &Env,
     origin: &str,
 ) -> worker::Result<ApplicationBuilder> {
+    configure_with_env(app, env, origin, &[])
+}
+
+/// Bridge application-specific Worker variables or secrets into Laravel's configuration.
+/// The application explicitly lists the additional keys it reads.
+pub fn configure_with_env(
+    app: ApplicationBuilder,
+    env: &Env,
+    origin: &str,
+    additional: &[&str],
+) -> worker::Result<ApplicationBuilder> {
     let key = env.secret("APP_KEY")?.to_string();
     let variables = [
         ("APP_ENV", "production"),
@@ -26,9 +37,17 @@ pub fn configure(
         (name, value)
     });
 
-    Ok(app.replace_env(LaravelEnv::from_iter(
+    let app = app.replace_env(LaravelEnv::from_iter(
         settings.into_iter().chain([("APP_KEY", key)]),
-    )))
+    ));
+    let extra = additional.iter().filter_map(|&name| {
+        env.var(name)
+            .map(|value| value.to_string())
+            .or_else(|_| env.secret(name).map(|value| value.to_string()))
+            .ok()
+            .map(|value| (name, value))
+    });
+    Ok(app.with_envs(extra))
 }
 
 /// Extract the origin carried by an incoming Worker request.
