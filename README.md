@@ -232,9 +232,11 @@ the same exporter for queue invocations to continue traces from Laravel's job pa
 
 - [`src/build/`](src/build/) contains the Worker entry-point generator, its JavaScript templates,
   and Vite asset generation. Cargo runs this code on the build host.
-- [`src/runtime/`](src/runtime/) contains the code compiled to Wasm. HTTP transport lives in
-  `http/`, database drivers and Durable Object support in `database/`, dispatch and background work
-  in `events/`, and Inertia and Vite integration in `views/`.
+- [`src/runtime/`](src/runtime/) contains the code compiled to Wasm. Laravel drivers and
+  transports live in [`drivers/`](src/runtime/drivers/). `bindings.rs` maps named Cloudflare
+  resources to Laravel services.
+  Incoming HTTP dispatch lives in `http/`, database connections and migrations in `database/`,
+  event delivery and subscriptions in `events/`, and Inertia and Vite integration in `views/`.
 
 ## Verify the crate
 

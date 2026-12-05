@@ -6,8 +6,7 @@ use laravel::http::client::Client;
 use tower_service::Service;
 use worker::{Env, HttpRequest};
 
-use super::WorkersFetch;
-use crate::worker_error;
+use crate::{WorkersFetch, worker_error};
 
 /// Installs Workers Fetch as Laravel's default HTTP transport and serves the incoming request.
 /// The app can override the default client through its usual service registration.

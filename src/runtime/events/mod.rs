@@ -1,7 +1,7 @@
 #[cfg(feature = "broadcasting")]
-pub mod broadcast;
+pub(super) mod broadcast;
 #[cfg(feature = "queues")]
-pub mod queue;
+pub(super) mod queue;
 pub mod schedule;
 #[cfg(feature = "workflows")]
 pub mod workflow;
