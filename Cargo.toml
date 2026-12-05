@@ -8,6 +8,7 @@ repository = "https://github.com/bosunski/laravel-workers-adapter"
 publish = false
 
 [features]
+entrypoint-build = ["dep:serde_json"]
 inertia-ssr = ["dep:inertia", "dep:serde", "dep:serde-wasm-bindgen", "dep:serde_json", "dep:wasm-bindgen"]
 vite = ["dep:minijinja", "dep:serde_json", "laravel-rust/minijinja"]
 vite-build = ["dep:laravel-vite-rust", "dep:serde_json"]

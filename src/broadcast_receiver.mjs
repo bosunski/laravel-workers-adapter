@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 
-export function broadcastReceiver({ presenceEvent, socketId } = {}) {
+function broadcastReceiver({ presenceEvent, socketId } = {}) {
     return class extends DurableObject {
         async fetch(request) {
             if (request.method === 'POST' && new URL(request.url).pathname === '/broadcast') {

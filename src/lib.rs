@@ -13,6 +13,8 @@ pub mod database;
 pub mod durable_database;
 #[cfg(all(target_arch = "wasm32", feature = "email"))]
 pub mod email;
+#[cfg(all(not(target_arch = "wasm32"), feature = "entrypoint-build"))]
+pub mod entrypoint_build;
 #[cfg(target_arch = "wasm32")]
 mod http;
 

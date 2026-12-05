@@ -1,6 +1,6 @@
 import { WorkflowEntrypoint } from 'cloudflare:workers';
 
-export function workflowEntrypoint(Worker, { runId, workflow } = {}) {
+function workflowEntrypoint(Worker, { runId, workflow } = {}) {
     const path = workflow === undefined ? '/' : '/_laravel/workflows/' + encodeURIComponent(workflow);
     return class extends WorkflowEntrypoint {
         async run(event, step) {

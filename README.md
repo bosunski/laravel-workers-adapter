@@ -75,8 +75,28 @@ The Workers transport handles Laravel HTTP client requests with in-memory bodies
 
 Use `scheduled_event!` to export a Cron callback and `schedule::scheduled(application, event)` to run Laravel's due tasks. The D1 integration also provides `D1Migrations::fetch`, `consume`, and `scheduled` to prepare the schema before dispatch. Scheduled callbacks can inject `schedule::ScheduledAt`.
 
+Enable `entrypoint-build` on your Worker build dependency to generate the module Wrangler loads.
+Declare the class exports in `build.rs` and set `main` to the generated file in Wrangler:
+
+```rust
+laravel_workers::entrypoint_build::Entrypoint::new("./build/worker/shim.mjs")
+    .durable_object("WorkspaceInbox")
+    .broadcast_receiver("LiveChannel", Some("room.presence"))
+    .workflow("Followup", "incidents.followup", Some("id"))
+    .write(".entry.mjs")?;
+```
+
+Declare only the classes you use. Enable `broadcasting` or `workflows` on the build
+dependency for their respective exports. Keep the matching class names, bindings, and
+migrations in your Wrangler configuration. Ignore the generated file in the application repo.
+
 The broadcast transport supports private and presence channels with an application-supplied prefix.
-Enable `broadcasting` on the runtime and build dependencies and call
+Use a Laravel GET route to authorize subscriptions and pass the request, binding name, and
+authorized channel suffix to `broadcast::subscribe`. It validates same-origin upgrades and
+forwards the WebSocket response from the receiver.
+
+For applications with a custom Worker entry point, enable
+`broadcasting` on the runtime and build dependencies and call
 `broadcast_build::write_receiver(".broadcast.mjs")` from the Worker build script. Export the
 receiver as the class named in the Wrangler Durable Object binding:
 
@@ -86,8 +106,7 @@ import { broadcastReceiver } from './.broadcast.mjs';
 export const LiveChannel = broadcastReceiver({ presenceEvent: 'room.presence' });
 ```
 
-Authorize WebSocket upgrades in your Worker and forward them to the object named by the channel
-suffix. Keep the receiver's `POST /broadcast` endpoint internal to the namespace. The receiver
+Keep the receiver's `POST /broadcast` endpoint internal to the namespace. The receiver
 uses WebSocket hibernation and delivers Laravel envelopes to connected clients. The optional
 `presenceEvent` emits the number of open connections on join and leave. To use Laravel's socket
 exclusion, provide a `socketId(request)` option that resolves to the trusted socket ID assigned to
@@ -97,8 +116,8 @@ Use `Run::step_with` with a repeatable Rust closure and a constant retry delay f
 Workflows. Pass `WorkersSteps::new` a function receiving `(name, config, work)` that calls
 `step.do(name, config, ({ attempt }) => work(attempt))`. Supply `WorkersSteps::with_wait` to map
 `Run::wait_for` to `step.waitForEvent`. Cloudflare owns run creation, history, retries, and signal
-delivery. Enable `workflows` on the runtime and build dependencies and call
-`workflow_build::write_entrypoint(".workflow.mjs")` from the Worker build script.
+delivery. For a custom Worker entry point, enable `workflows` on the runtime and build
+dependencies and call `workflow_build::write_entrypoint(".workflow.mjs")` from the build script.
 
 Register each workflow in a plain Laravel route file:
 
