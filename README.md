@@ -42,6 +42,13 @@ Wrangler static assets. Set `APP_KEY` as a Worker secret. The starter can use
 `APP_URL` to set the application's public URL and `INERTIA_SSR=false` to turn
 off server rendering.
 
+With Inertia React and Vite 8, add the `laravel-workers-vite` package from this
+Git repository at the same revision as the Rust adapter. In the Vite config,
+replace the `inertia()` plugin entry with `workersInertia(mode)` imported from
+`laravel-workers-vite`. Keep the app's other plugins in place. The
+`vite build --ssr --mode workers-ssr` build writes `workers/.ssr/render.mjs`,
+which the Rust helper loads. Native builds use the standard Inertia plugin.
+
 ## Worker entry point
 
 ```rust

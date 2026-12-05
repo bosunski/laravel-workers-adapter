@@ -1,0 +1,17 @@
+{
+    "name": "laravel-workers-vite",
+    "version": "0.1.0",
+    "private": true,
+    "type": "module",
+    "files": ["vite"],
+    "exports": {
+        ".": {
+            "types": "./vite/index.d.mts",
+            "import": "./vite/index.mjs"
+        }
+    },
+    "peerDependencies": {
+        "@inertiajs/vite": "^3.8.0",
+        "vite": "^8.0.0"
+    }
+}
