@@ -10,7 +10,7 @@ use worker::{Env, HttpRequest, State, send::SendWrapper};
 
 use crate::{
     database::do_connections,
-    http::incoming::{route, with_workers_fetch},
+    runtime::http::incoming::{route, with_workers_fetch},
     worker_error,
 };
 

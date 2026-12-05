@@ -6,7 +6,7 @@ use laravel::foundation::ApplicationBuilder;
 use sqlx_cloudflare_d1::D1Connection;
 use worker::{Env, ScheduledEvent};
 
-use crate::http::incoming::with_workers_fetch;
+use crate::runtime::http::incoming::with_workers_fetch;
 use crate::worker_error;
 
 /// Resolve Laravel's configured `d1://BINDING` connections from this Worker invocation.
@@ -77,7 +77,7 @@ impl D1Migrations {
         request: worker::HttpRequest,
         env: Env,
     ) -> worker::Result<laravel::axum::response::Response> {
-        crate::http::incoming::route(self.boot(builder).await?, request, env).await
+        crate::runtime::http::incoming::route(self.boot(builder).await?, request, env).await
     }
 
     /// Run a queue delivery once the D1 schema is ready.

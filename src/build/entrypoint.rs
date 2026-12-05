@@ -76,7 +76,7 @@ impl<'a> Entrypoint<'a> {
             .iter()
             .any(|(_, export)| matches!(export, Export::BroadcastReceiver { .. }))
         {
-            source.push_str(include_str!("broadcast_receiver.mjs"));
+            source.push_str(include_str!("templates/broadcast_receiver.mjs"));
         }
         #[cfg(feature = "workflows")]
         if self
@@ -84,7 +84,7 @@ impl<'a> Entrypoint<'a> {
             .iter()
             .any(|(_, export)| matches!(export, Export::Workflow { .. }))
         {
-            source.push_str(include_str!("workflow_entrypoint.mjs"));
+            source.push_str(include_str!("templates/workflow_entrypoint.mjs"));
         }
 
         let mut names = std::collections::HashSet::from(["default"]);
@@ -125,10 +125,6 @@ impl<'a> Entrypoint<'a> {
             .expect("formatting JavaScript into a String");
         }
 
-        println!("cargo::rerun-if-changed={path}");
-        if std::fs::read_to_string(path).as_deref().ok() != Some(source.as_str()) {
-            std::fs::write(path, source)?;
-        }
-        Ok(())
+        super::write_generated(path, &source)
     }
 }

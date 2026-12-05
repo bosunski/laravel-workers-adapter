@@ -17,7 +17,7 @@ use tracing::instrument::WithSubscriber;
 use worker::{Env, Fetch, Headers, HttpRequest, Method, Request, RequestInit};
 
 use self::response_body::TracedBody;
-use crate::http::incoming::with_workers_fetch;
+use super::http::incoming::with_workers_fetch;
 
 const MAX_SPANS: usize = 256;
 
@@ -47,10 +47,10 @@ impl WorkersTelemetry {
     ) -> worker::Result<laravel::axum::response::Response> {
         let app = with_workers_fetch(application)
             .try_create()
-            .map_err(super::worker_error)?;
+            .map_err(crate::worker_error)?;
         let trace = InvocationTrace::new(&self.service, false);
         let dispatch = app.trace_dispatch(&trace.provider);
-        let response = super::dispatch(app, request, env)
+        let response = crate::dispatch(app, request, env)
             .with_subscriber(dispatch.clone())
             .await;
         match response {
@@ -89,7 +89,7 @@ impl WorkersTelemetry {
         let payload = ExportTraceServiceRequest {
             resource_spans: group_spans_by_resource_and_scope(spans, &resource.into()),
         };
-        let body = serde_json::to_string(&payload).map_err(super::worker_error)?;
+        let body = serde_json::to_string(&payload).map_err(crate::worker_error)?;
         let headers = Headers::new();
         headers.set("Content-Type", "application/json")?;
         headers.set("Authorization", &self.authorization)?;
@@ -101,7 +101,7 @@ impl WorkersTelemetry {
             .send()
             .await?;
         if !(200..300).contains(&response.status_code()) {
-            return Err(super::worker_error(format!(
+            return Err(crate::worker_error(format!(
                 "collector returned HTTP {}",
                 response.status_code()
             )));

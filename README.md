@@ -228,6 +228,14 @@ The `telemetry` feature exports Laravel OpenTelemetry spans over HTTP/JSON witho
 background-thread exporter. Requests keep their spans through response completion. Configure
 the same exporter for queue invocations to continue traces from Laravel's job payloads.
 
+## Source layout
+
+- [`src/build/`](src/build/) contains the Worker entry-point generator, its JavaScript templates,
+  and Vite asset generation. Cargo runs this code on the build host.
+- [`src/runtime/`](src/runtime/) contains the code compiled to Wasm. HTTP transport lives in
+  `http/`, database drivers and Durable Object support in `database/`, dispatch and background work
+  in `events/`, and Inertia and Vite integration in `views/`.
+
 ## Verify the crate
 
 ```sh

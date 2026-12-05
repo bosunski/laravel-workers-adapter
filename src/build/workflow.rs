@@ -1,13 +1,9 @@
 /// Write the adapter's Workflow class factory for the Worker's JavaScript entry point.
 /// `path` is relative to the Worker Cargo manifest.
 pub fn write_entrypoint(path: &str) -> std::io::Result<()> {
-    println!("cargo::rerun-if-changed={path}");
     let content = concat!(
-        include_str!("workflow_entrypoint.mjs"),
+        include_str!("templates/workflow_entrypoint.mjs"),
         "\nexport { workflowEntrypoint };\n",
     );
-    if std::fs::read_to_string(path).as_deref().ok() != Some(content) {
-        std::fs::write(path, content)?;
-    }
-    Ok(())
+    super::write_generated(path, content)
 }

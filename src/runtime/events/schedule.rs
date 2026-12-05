@@ -13,8 +13,8 @@ pub async fn scheduled(
     event: ScheduledEvent,
 ) -> worker::Result<()> {
     scheduled_with(application, event, async |builder| {
-        let app = builder.try_create().map_err(super::worker_error)?;
-        app.boot().await.map_err(super::worker_error)?;
+        let app = builder.try_create().map_err(crate::worker_error)?;
+        app.boot().await.map_err(crate::worker_error)?;
         Ok(app)
     })
     .await
@@ -32,14 +32,14 @@ pub(crate) async fn scheduled_with(
         return Err(Error::RustError("invalid scheduled event timestamp".into()));
     }
     let timestamp =
-        Timestamp::from_millisecond(milliseconds as i64).map_err(super::worker_error)?;
+        Timestamp::from_millisecond(milliseconds as i64).map_err(crate::worker_error)?;
     let app = boot(application.with_services(move |services| {
         services.instance(ScheduledAt(timestamp));
     }))
     .await?;
     app.scope(async || run_due_at(timestamp).await)
         .await
-        .map_err(super::worker_error)
+        .map_err(crate::worker_error)
 }
 
 #[doc(hidden)]

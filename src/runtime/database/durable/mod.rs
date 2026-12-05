@@ -1,7 +1,10 @@
+mod application;
+mod connection;
 mod declaration;
 
-pub use crate::database::{DurableLaravel, do_connections};
 pub use crate::durable_object;
+pub use application::DurableLaravel;
+pub use connection::do_connections;
 
 use wasm_bindgen::prelude::*;
 
