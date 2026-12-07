@@ -98,7 +98,7 @@ fn write_metadata(sql: &SqlStorage) -> Result<(u64, Option<i64>), DatabaseError>
             "invalid SQLite write metadata".into(),
         ));
     };
-    let rows_affected = u64::try_from(*changes)
-        .map_err(|error| DatabaseError::Protocol(error.to_string().into()))?;
+    let rows_affected =
+        u64::try_from(*changes).map_err(|error| DatabaseError::Protocol(error.to_string()))?;
     Ok((rows_affected, Some(*rowid)))
 }

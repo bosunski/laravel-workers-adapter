@@ -36,7 +36,7 @@ Add the adapter and the matching Laravel Rust revision to your Worker's `Cargo.t
 ```toml
 [dependencies]
 laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter" }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "905191cf9fd09cd16980ffe3cd18e112ff8eda41", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "5c6406a7bfec9d48bb05507d801a2925dd0091f6", default-features = false }
 worker = { version = "=0.9.0", features = ["http"] }
 ```
 
@@ -247,7 +247,7 @@ Laravel statements as one atomic operation on D1 or Durable Object SQLite.
 
 For D1 sessions, use `WorkerBindings::database_sessions` with your Laravel D1 connection name. Use Laravel's migration runner to install the `sessions` schema.
 On the current framework revision, create the schema in a `MigrationPlan` since the
-`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/905191cf9fd09cd16980ffe3cd18e112ff8eda41/docs/session.md#the-database-session-table)
+`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/5c6406a7bfec9d48bb05507d801a2925dd0091f6/docs/session.md#the-database-session-table)
 
 Laravel rejects `begin()` and `transaction()` on D1 and Durable Object SQLite connections registered by this adapter.
 Use `execute_sqlite_batch` when you can prepare all statements up front. If a write depends on
