@@ -33,9 +33,8 @@ impl<'a> WorkerBindings<'a> {
     pub fn d1(mut self, connection: &'static str, binding: &str) -> worker::Result<Self> {
         use laravel::config::database::ConnectionConfig;
 
-        self.env.d1(binding)?;
+        let database = crate::database::D1Sqlite::new(self.env.d1(binding)?);
         let url = format!("d1://{binding}");
-        let env = self.env.clone();
         self.application = self
             .application
             .with_config(move |config, _| {
@@ -44,8 +43,11 @@ impl<'a> WorkerBindings<'a> {
                     .database
                     .add_connection(connection, ConnectionConfig::new(url));
             })
-            .with_services(move |services| {
-                services.instance(crate::database::d1_connections(env));
+            .booted(async move |app| {
+                let manager = app.resolve::<laravel::db::DatabaseManager>().await?;
+                let config = manager.configuration(connection)?;
+                manager.add_sqlite_binding(connection, config, database.clone());
+                Ok(())
             });
         Ok(self)
     }

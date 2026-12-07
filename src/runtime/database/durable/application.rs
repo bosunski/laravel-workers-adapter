@@ -3,13 +3,13 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use laravel::{
     Application,
     config::database::ConnectionConfig,
-    db::{Migrations, Migrator, connection},
+    db::{DatabaseManager, Migrations, Migrator, connection},
     foundation::ApplicationBuilder,
 };
 use worker::{Env, HttpRequest, State, send::SendWrapper};
 
 use crate::{
-    database::do_connections,
+    database::DurableSqlite,
     runtime::http::incoming::{route, with_workers_fetch},
     worker_error,
 };
@@ -72,7 +72,12 @@ impl DurableLaravel {
             })
             .with_services(move |services| {
                 services.instance(env);
-                services.instance(do_connections(name.into(), move || state.storage()));
+            })
+            .booted(async move |app| {
+                let manager = app.resolve::<DatabaseManager>().await?;
+                let config = manager.configuration(name)?;
+                manager.add_sqlite_binding(name, config, DurableSqlite::new(state.storage()));
+                Ok(())
             })
             .try_create()
             .map_err(worker_error)?;
@@ -91,9 +96,12 @@ impl DurableLaravel {
                     app.boot().await?;
                     if !migrated.get() {
                         app.scope(async || {
-                            Migrator::new(connection(name)?, &migrations)
-                                .migrate(|_| {})
-                                .await?;
+                            (Migrator {
+                                connection: connection(name)?,
+                                migrations: &migrations,
+                            })
+                            .migrate(|_| {})
+                            .await?;
                             Ok::<_, laravel::Error>(())
                         })
                         .await?;

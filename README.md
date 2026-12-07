@@ -36,7 +36,7 @@ Add the adapter and the matching Laravel Rust revision to your Worker's `Cargo.t
 ```toml
 [dependencies]
 laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter" }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "ce109f43c09ffdf7d400b7d39acf73469304629b", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "905191cf9fd09cd16980ffe3cd18e112ff8eda41", default-features = false }
 worker = { version = "=0.9.0", features = ["http"] }
 ```
 
@@ -242,15 +242,15 @@ Pass the same migration catalog to the Worker application and `DurableLaravel`. 
 with `#[laravel::db::migration(connection = "timeline")]`, using the Laravel connection name you pass
 to `DurableLaravel::new`. The unmarked migrations run on the primary database. Each object runs the
 migrations for its named connection and records them in its own SQLite ledger. Use `MigrationPlan`
-for D1 and Durable Object SQLite migrations. Use `execute_atomic_batch` to submit prepared
+for D1 and Durable Object SQLite migrations. Use `execute_sqlite_batch` to submit prepared
 Laravel statements as one atomic operation on D1 or Durable Object SQLite.
 
 For D1 sessions, use `WorkerBindings::database_sessions` with your Laravel D1 connection name. Use Laravel's migration runner to install the `sessions` schema.
 On the current framework revision, create the schema in a `MigrationPlan` since the
-`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/ce109f43c09ffdf7d400b7d39acf73469304629b/docs/session.md#the-database-session-table)
+`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/905191cf9fd09cd16980ffe3cd18e112ff8eda41/docs/session.md#the-database-session-table)
 
-Cloudflare D1 rejects Laravel's `begin()` and `transaction()` calls with a D1-specific error.
-Use `execute_atomic_batch` when you can prepare all statements up front. If a write depends on
+Laravel rejects `begin()` and `transaction()` on D1 and Durable Object SQLite connections registered by this adapter.
+Use `execute_sqlite_batch` when you can prepare all statements up front. If a write depends on
 the current database state, express the condition in SQL and check what changed. A conditional
 `UPDATE` that matches zero rows succeeds, so it leaves other statements in the batch eligible
 to commit. Use a database with interactive transactions when Rust must decide the next statement
@@ -259,8 +259,7 @@ while the transaction is open. [D1 batch semantics](https://developers.cloudflar
 The R2 driver uses multipart writes above 5 MiB. Add a temporary-download signer using
 `with_download_urls` when the application serves the file through a Laravel signed route.
 
-The `telemetry` feature exports Laravel OpenTelemetry spans over HTTP/JSON without the native
-background-thread exporter. Requests keep their spans through response completion. Configure
+The `telemetry` feature exports Laravel spans over HTTP/JSON using an invocation-scoped subscriber. Application log events use the Worker runtime’s logging separately. Requests keep their spans through response completion. Configure
 the same exporter for queue invocations to continue traces from Laravel's job payloads.
 
 ## Source layout
