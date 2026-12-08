@@ -6,7 +6,7 @@ the same exact framework Git revision as the adapter.
 
 ## Upgrade the framework pin
 
-1. Follow the [Workers fork upgrade process](https://github.com/bosunski/rust-framework/blob/workers/0.2/WORKERS.md). Create an annotated tag on the maintained fork branch, such as `workers-v0.2.0.2`.
+1. Follow the [Workers fork upgrade process](https://github.com/bosunski/rust-framework/blob/workers/0.3/WORKERS.md). Create an annotated tag on the maintained fork branch, such as `workers-v0.3.0.1`.
 2. Open an adapter PR. Update the framework Git SHA in `Cargo.toml`, the Worker test fixtures, and the installation instructions. Set `package.metadata.workers.framework-tag` to the matching fork tag and regenerate `Cargo.lock`.
 3. Run the [candidate checks](#verify-the-candidate) and any targeted tests needed for the upgrade.
 4. Publish the fork release with its upstream revision and upgrade notes. Merge the adapter PR after the checks pass.
