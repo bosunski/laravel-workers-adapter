@@ -1,127 +1,135 @@
 # Laravel Rust on Cloudflare Workers
 
 > [!WARNING]
-> This is an experimental, independent integration for Laravel Rust. Adapter `v0.1.0`
+> This is an experimental, independent integration for Laravel Rust. It
 > supports Laravel Rust `0.2.0` and uses the maintained `workers-v0.2.0.2`
-> framework fork for Wasm builds. [Adapter releases](https://github.com/bosunski/laravel-workers-adapter/releases)
+> framework fork for Wasm builds.
 
 `laravel-workers` runs an existing Laravel Rust app on Cloudflare Workers.
-It sends incoming requests to the Laravel router and uses Workers Fetch for
-outbound HTTP. Enable the Cargo features for the Cloudflare bindings your app uses.
+Incoming requests go through your app's Laravel router.
 
 ## Add Workers to an existing app
 
-Start from an app using Laravel Rust 0.2.0 from crates.io with a project
-`Cargo.toml`, an exported `configure()` in `src/lib.rs`, and a working native
-console. Install rustup, Node.js 24, and the [Laravel CLI](https://laravel.com/rust/docs/installation#installing-the-laravel-cli).
+You'll run one of your app's existing routes in local Wrangler. Start with
+a Laravel Rust 0.2.0 app from crates.io that already runs natively. You'll
+need [rustup](https://rustup.rs/), Node.js 24 with npm, and the [Laravel CLI](https://laravel.com/rust/docs/installation#installing-the-laravel-cli).
 Check that `laravel --version` starts with `Laravel CLI`.
 
-Add the adapter to the native app.
+### Install the adapter
+
+From the directory containing the app's `Cargo.toml`, add the adapter with
+native console commands enabled.
 
 ```sh
-cargo add laravel-workers --git https://github.com/bosunski/laravel-workers-adapter --tag v0.1.0 --features commands
+cargo add laravel-workers --git https://github.com/bosunski/laravel-workers-adapter --branch main --features commands
 ```
 
-Register the provider in the app's existing builder. The Worker build reuses
-this builder, so guard the console provider for native builds.
+This uses the current adapter from `main`. Cargo records the exact revision in
+`Cargo.lock`, and setup uses that same revision for the Worker build. See
+[adapter releases](https://github.com/bosunski/laravel-workers-adapter/releases) for tagged versions.
+
+### Register the service provider
+
+The Worker uses your app's existing `configure()` function. It must be public
+at the library root. If you define it in `src/app.rs`, re-export it from
+`src/lib.rs`.
 
 ```rust
-.with_providers(|providers| {
-    #[cfg(not(target_arch = "wasm32"))]
-    providers.add(laravel_workers::WorkersCommands);
-})
+pub use app::configure;
 ```
 
-From the app root, check the project, preview the generated files, then apply
-setup.
+In `configure()`, register `WorkersCommands` after creating the application
+builder. Keep the rest of the builder chain, including your routes.
+
+```rust
+let application = Application::configure();
+
+#[cfg(not(target_arch = "wasm32"))]
+let application = application.with_providers(|providers| {
+    providers.add(laravel_workers::WorkersCommands);
+});
+```
+
+If your existing `with_providers` closure also registers Wasm providers, add
+the `providers.add(...)` line to that closure with the native target guard
+on the line.
+
+### Generate the Worker files
+
+`workers:doctor` reads your app's manifest and lockfile, checks the Laravel
+version, and reports whether the Worker entry point and Wrangler config exist.
+In a fresh app, expect both statuses to say `missing`. The dry run shows
+which files setup would create or keep.
 
 ```sh
 laravel workers:doctor
 laravel workers:setup --name my-app --dry-run
+```
+
+When the preview looks right, generate the files.
+
+```sh
 laravel workers:setup --name my-app
 ```
 
-Setup adds a separate Worker manifest with the matching Wasm framework pin, a
-Wrangler config, and an entry point that calls the existing Laravel builder.
-It preserves existing files. Use `--adapter-features` to enable features such as
-`r2-storage`. Review the generated manifest for native-only dependencies, supply
-any required bindings, and make sure the configured assets directory exists.
+Setup writes `workers/Cargo.toml`, `workers/wrangler.jsonc`,
+`workers/entry.rs`, `workers/rust-toolchain.toml`, and `workers/.gitignore`.
+It also registers the entry point in `src/lib.rs` for Wasm builds. Setup
+keeps existing files when you rerun it.
+
+Review `workers/Cargo.toml` for native-only dependencies. To enable features
+when creating the Worker manifest, pass `--adapter-features r2-storage`, for
+example, and add the corresponding bindings in `workers/wrangler.jsonc`.
+Edit that manifest directly if setup has already created it.
+
+#### Static assets
+
+If `public/` exists at setup time, the generated Wrangler config serves
+static assets from it. Make sure that directory exists in each checkout that
+uses the generated assets setting. For an API-only app without `public/`,
+setup omits the setting.
+
+To serve assets later, add `"assets": { "directory": "../public" }` to
+`workers/wrangler.jsonc` once the directory exists. If an earlier setup
+generated an `assets` entry for an API-only app, remove that entry.
+
+### Run locally
 
 ```sh
 laravel workers:dev
 ```
 
-The Laravel CLI builds the native app and runs its registered command. To run
-the same command through Cargo, use `cargo run -- workers:dev`.
+The generated toolchain file selects Rust 1.99.0 and the
+`wasm32-unknown-unknown` target. On first run, the command installs
+worker-build 0.9.0 into the ignored `workers/.tools/` directory if the required
+version is missing. It runs Wrangler 4.170.0 through `npx` and creates a
+persistent local `APP_KEY` in `workers/.dev.vars` if that file is missing.
 
-`workers:dev` starts Wrangler locally and creates a persistent local `APP_KEY` if
-`workers/.dev.vars` is missing. Open the URL Wrangler prints, usually
-`http://localhost:8787`, and visit an existing Laravel route to confirm it works.
-
-If you already have a Wrangler project, follow [manual Worker setup](#manual-worker-setup).
-
-## Manual Worker setup
-
-Add the adapter and the matching Laravel Rust revision to your Worker's
-`Cargo.toml`. Use the same Laravel Rust Git source and revision as the adapter
-so Cargo uses the same framework types.
-
-```toml
-[lib]
-crate-type = ["cdylib"]
-
-[dependencies]
-laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter", tag = "v0.1.0" }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "e12840b74800230889f7c7923524c6403b199b15", default-features = false }
-worker = { version = "=0.9.0", features = ["http"] }
-```
-
-Add the fetch handler to the Worker library. Here `crate::configure()` is the
-app's existing function that returns its Laravel `ApplicationBuilder`. In a
-separate Worker crate, use the app library's exported function.
-
-```rust
-use worker::{Context, Env, HttpRequest, Response, event};
-
-#[event(fetch)]
-async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<Response> {
-    let origin = laravel_workers::starter::request_origin(&request)?;
-    let app = laravel_workers::starter::configure_with_env(crate::configure(), &env, &origin, &[])?;
-    let app = laravel_workers::WorkerBindings::new(app, &env).finish();
-    laravel_workers::fetch(app, request, env).await?.try_into()
-}
-```
-
-Set `main` to the Wasm shim in the Wrangler config beside the Worker manifest.
-If you have a JavaScript entry point, import the shim there and use that file
-as `main`. Keep your app's existing Wrangler compatibility date and bindings.
-
-```jsonc
-{
-  "name": "my-app",
-  "main": "build/worker/shim.mjs",
-  "compatibility_date": "2026-12-02",
-  "build": { "command": "worker-build --release" }
-}
-```
-
-The fetch handler expects an `APP_KEY` secret. From the native app, run
-`laravel key:generate --show` and save the result as `APP_KEY=<key>` in
-a local, ignored `.dev.vars` file beside the Wrangler config.
-
-With worker-build 0.9.0 and Wrangler 4.170.0 on PATH, start Wrangler from the
-Worker directory. Wrangler builds for `wasm32-unknown-unknown`.
+Open the URL Wrangler prints and visit one of your app's existing routes.
+Run this in another terminal, replacing `/health` with that route's path
+and using the port Wrangler prints.
 
 ```sh
-wrangler dev --local
+curl -i http://localhost:8787/health
 ```
 
-Open an existing Laravel route at the URL Wrangler prints. Set `APP_KEY` with
-`wrangler secret put APP_KEY` for the deployed Worker.
+Expect HTTP 200 and the response that route normally returns.
+
+To run the command without the Laravel CLI, use `cargo run -- workers:dev`
+from the app root. The same Cargo form works for `workers:doctor` and
+`workers:setup`.
+
+### Next steps
+
+- Map your app's Laravel connections to [Cloudflare integrations](#integrations).
+- Add [Inertia server rendering](#inertia-server-rendering) if your app uses Inertia.
+- Use [manual Worker setup](#manual-worker-setup) if you already have a Wrangler project.
 
 ## Integrations
 
-Enable each feature on the adapter dependency in the Worker manifest.
+Enable the Cargo features your app uses on the `laravel-workers` dependency in
+`workers/Cargo.toml`. Examples that use `WorkerBindings` extend the builder in
+`workers/entry.rs`. Match their binding names to `workers/wrangler.jsonc`.
 
 | Cargo feature | Application setup |
 | --- | --- |
@@ -137,6 +145,7 @@ Enable each feature on the adapter dependency in the Worker manifest.
 
 ### HTTP transport
 
+The adapter installs Workers Fetch for Laravel's [HTTP client](https://laravel.com/rust/docs/http-client).
 Laravel handlers can read the raw Worker `Env` from request extensions or the
 service container. Use `WorkerBindings` to map Wrangler bindings to Laravel
 drivers.
@@ -190,8 +199,19 @@ which the Rust helper loads. Native builds use the standard Inertia plugin.
 ### D1 and SQLite
 
 With `d1-database` enabled, use `WorkerBindings::d1` for the shared database
-connection and `database::D1Migrations` to run the application's registered
-migrations on first boot.
+connection. Register it in the Worker entry point.
+
+```rust
+let app = laravel_workers::WorkerBindings::new(app, &env)
+    .d1("d1", "DB")?
+    .finish();
+```
+
+Here `d1` is the [Laravel connection name](https://laravel.com/rust/docs/database),
+and `DB` is the Wrangler binding name. Use `database::D1Migrations` to run
+the application's registered migrations on first boot. The
+[D1 Worker fixture](tests/fixtures/worker-d1/) shows the binding and migration
+runner together.
 
 Pass the same migration catalog to the Worker application and `DurableLaravel`. Tag an object migration
 with `#[laravel::db::migration(connection = "timeline")]`, using the Laravel connection name you pass
@@ -199,12 +219,18 @@ to `DurableLaravel::new`. The unmarked migrations run on the primary database. E
 migrations for its named connection and records them in its own SQLite ledger. Use `MigrationPlan`
 for D1 and Durable Object SQLite migrations.
 
-For D1 sessions, use `WorkerBindings::database_sessions` with your Laravel D1 connection name. Use Laravel's migration runner to install the `sessions` schema.
-On the current framework revision, create the schema in a `MigrationPlan` since the
-`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/e12840b74800230889f7c7923524c6403b199b15/docs/session.md#the-database-session-table)
+#### Database sessions
 
-Laravel rejects `begin()` and `transaction()` on D1 and Durable Object SQLite connections registered by this adapter.
-Use `execute_sqlite_batch` to run prepared Laravel statements as one atomic operation. If a write depends on
+For [database sessions](https://laravel.com/rust/docs/session), call
+`database_sessions("d1")` after `d1("d1", "DB")` and before `finish()`.
+Use Laravel's migration runner to install the `sessions` schema. On this
+framework revision, define the schema in a `MigrationPlan` because
+`session::table!()` uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/e12840b74800230889f7c7923524c6403b199b15/docs/session.md#the-database-session-table)
+
+#### Atomic writes
+
+The adapter's D1 and Durable Object SQLite connections reject `begin()` and
+`transaction()`. Use `execute_sqlite_batch` to run prepared Laravel statements as one atomic operation. If a write depends on
 the current database state, express the condition in SQL and check what changed. A conditional
 `UPDATE` that matches zero rows succeeds, so it leaves other statements in the batch eligible
 to commit. Use a database with interactive transactions when Rust must decide the next statement
@@ -289,9 +315,19 @@ app code. Add forward migrations normally and keep existing migration filenames.
 
 ### R2 storage
 
-Use `WorkerBindings::r2_disk` to register a named Laravel filesystem disk.
-The R2 driver uses multipart writes above 5 MiB. Add a temporary-download signer using
-`with_download_urls` when the application serves the file through a Laravel signed route.
+Enable `r2-storage` and use `WorkerBindings::r2_disk` to register an R2-backed
+[Laravel filesystem disk](https://laravel.com/rust/docs/filesystem).
+
+```rust
+let app = laravel_workers::WorkerBindings::new(app, &env)
+    .r2_disk("uploads", "UPLOADS", 25 * 1024 * 1024)?
+    .finish();
+```
+
+Here `uploads` is the Laravel disk, `UPLOADS` is the Wrangler bucket binding,
+and the example write limit is 25 MiB. The driver uses multipart writes above
+5 MiB. Call `with_download_urls` on the R2 driver when the app serves temporary
+downloads through a Laravel signed route.
 
 ### Email
 
@@ -406,6 +442,66 @@ OTLP collector. The subscriber is scoped to the invocation, and request spans
 stay open through response completion. Configure the same exporter for queue
 invocations to continue traces from Laravel's job payloads. Application log
 events go to the Worker runtime's logs.
+
+## Manual Worker setup
+
+If your app already has a Wrangler project, use this setup to add Laravel to
+its Worker. Add the adapter and the matching Laravel Rust revision to your Worker's
+`Cargo.toml`. Use the same Laravel Rust Git source and revision as the adapter
+so Cargo uses the same framework types.
+
+```toml
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter", branch = "main" }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "e12840b74800230889f7c7923524c6403b199b15", default-features = false }
+worker = { version = "=0.9.0", features = ["http"] }
+```
+
+Add the fetch handler to the Worker library. Here `crate::configure()` is the
+app's existing function that returns its Laravel `ApplicationBuilder`. In a
+separate Worker crate, use the app library's exported function.
+
+```rust
+use worker::{Context, Env, HttpRequest, Response, event};
+
+#[event(fetch)]
+async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<Response> {
+    let origin = laravel_workers::starter::request_origin(&request)?;
+    let app = laravel_workers::starter::configure_with_env(crate::configure(), &env, &origin, &[])?;
+    let app = laravel_workers::WorkerBindings::new(app, &env).finish();
+    laravel_workers::fetch(app, request, env).await?.try_into()
+}
+```
+
+Set `main` to the Wasm shim in the Wrangler config beside the Worker manifest.
+If you have a JavaScript entry point, import the shim there and use that file
+as `main`. Keep your app's existing Wrangler compatibility date and bindings.
+
+```jsonc
+{
+  "name": "my-app",
+  "main": "build/worker/shim.mjs",
+  "compatibility_date": "2026-12-02",
+  "build": { "command": "worker-build --release" }
+}
+```
+
+The fetch handler expects an `APP_KEY` secret. From the native app, run
+`laravel key:generate --show` and save the result as `APP_KEY=<key>` in
+a local, ignored `.dev.vars` file beside the Wrangler config.
+
+With worker-build 0.9.0 and Wrangler 4.170.0 on PATH, start Wrangler from the
+Worker directory. Wrangler builds for `wasm32-unknown-unknown`.
+
+```sh
+wrangler dev --local
+```
+
+Open an existing Laravel route at the URL Wrangler prints. Set `APP_KEY` with
+`wrangler secret put APP_KEY` for the deployed Worker.
 
 ## Contributing
 

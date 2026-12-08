@@ -56,17 +56,19 @@ async fn setup(
         return Err(Error::msg("Choose a lowercase Worker name with --name."));
     }
 
-    let config = json!({
+    let mut config = json!({
         "name": name,
         "main": "build/worker/shim.mjs",
         "compatibility_date": "2026-12-02",
-        "assets": { "directory": "../public" },
         "build": {
             "command": "worker-build --release",
             "cwd": ".",
             "watch_dir": ["../src", "entry.rs", "Cargo.toml"],
         },
     });
+    if root.join("public").is_dir() {
+        config["assets"] = json!({ "directory": "../public" });
+    }
     let config = format!("{}\n", serde_json::to_string_pretty(&config)?);
     let manifest = project.worker_manifest(&adapter_features)?;
     let files = [
@@ -115,11 +117,11 @@ async fn setup(
 
 #[laravel::console::command("workers:dev")]
 async fn dev(#[arg(long, default_value_t = 8787)] port: u16) -> Result<u8> {
-    let root = &laravel::config().app.base_path;
-    if !root.join("workers/wrangler.jsonc").is_file() {
+    let workers = std::path::absolute(laravel::config().app.base_path.join("workers"))?;
+    if !workers.join("wrangler.jsonc").is_file() {
         return Err(Error::msg("Run laravel workers:setup first."));
     }
-    let secrets = root.join("workers/.dev.vars");
+    let secrets = workers.join(".dev.vars");
     if !secrets.exists() {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -133,7 +135,7 @@ async fn dev(#[arg(long, default_value_t = 8787)] port: u16) -> Result<u8> {
         writeln!(file, "APP_KEY={key}")?;
     }
 
-    let tools = root.join("workers/.tools");
+    let tools = workers.join(".tools");
     let path = std::env::join_paths(std::iter::once(tools.join("bin")).chain(
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
     ))?;
@@ -145,7 +147,7 @@ async fn dev(#[arg(long, default_value_t = 8787)] port: u16) -> Result<u8> {
         .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"0.9.0")
     {
         let installed = Command::new("cargo")
-            .current_dir(root.join("workers"))
+            .current_dir(&workers)
             .args([
                 "install",
                 "worker-build",
@@ -163,7 +165,7 @@ async fn dev(#[arg(long, default_value_t = 8787)] port: u16) -> Result<u8> {
 
     let status = Command::new("npx")
         .env("PATH", &path)
-        .current_dir(root.join("workers"))
+        .current_dir(&workers)
         .args([
             "--yes",
             "wrangler@4.170.0",
