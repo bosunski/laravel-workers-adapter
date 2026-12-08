@@ -13,7 +13,8 @@ outbound HTTP. Enable the Cargo features for the Cloudflare bindings your app us
 
 Start from an app using Laravel Rust 0.2.0 from crates.io with a project
 `Cargo.toml`, an exported `configure()` in `src/lib.rs`, and a working native
-console. Install rustup and Node.js 24 for local Workers development.
+console. Install rustup, Node.js 24, and the [Laravel CLI](https://laravel.com/rust/docs/installation#installing-the-laravel-cli).
+Check that `laravel --version` starts with `Laravel CLI`.
 
 Add the adapter to the native app.
 
@@ -35,9 +36,9 @@ From the app root, check the project, preview the generated files, then apply
 setup.
 
 ```sh
-cargo run -- workers:doctor
-cargo run -- workers:setup --name my-app --dry-run
-cargo run -- workers:setup --name my-app
+laravel workers:doctor
+laravel workers:setup --name my-app --dry-run
+laravel workers:setup --name my-app
 ```
 
 Setup adds a separate Worker manifest with the matching Wasm framework pin, a
@@ -47,10 +48,13 @@ It preserves existing files. Use `--adapter-features` to enable features such as
 any required bindings, and make sure the configured assets directory exists.
 
 ```sh
-cargo run -- workers:dev
+laravel workers:dev
 ```
 
-This starts Wrangler locally and creates a persistent local `APP_KEY` if
+The Laravel CLI builds the native app and runs its registered command. To run
+the same command through Cargo, use `cargo run -- workers:dev`.
+
+`workers:dev` starts Wrangler locally and creates a persistent local `APP_KEY` if
 `workers/.dev.vars` is missing. Open the URL Wrangler prints, usually
 `http://localhost:8787`, and visit an existing Laravel route to confirm it works.
 
@@ -102,7 +106,7 @@ as `main`. Keep your app's existing Wrangler compatibility date and bindings.
 ```
 
 The fetch handler expects an `APP_KEY` secret. From the native app, run
-`cargo run -- key:generate --show` and save the result as `APP_KEY=<key>` in
+`laravel key:generate --show` and save the result as `APP_KEY=<key>` in
 a local, ignored `.dev.vars` file beside the Wrangler config.
 
 With worker-build 0.9.0 and Wrangler 4.170.0 on PATH, start Wrangler from the
