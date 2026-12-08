@@ -1,0 +1,15 @@
+{
+    "name": "laravel-workers-d1-test",
+    "main": "build/worker/shim.mjs",
+    "compatibility_date": "2026-12-04",
+    "vars": {
+        "APP_KEY": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    },
+    "d1_databases": [
+        {
+            "binding": "DB",
+            "database_name": "local-test",
+            "database_id": "00000000-0000-4000-8000-000000000001"
+        }
+    ]
+}

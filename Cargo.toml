@@ -7,6 +7,9 @@ rust-version = "1.99"
 repository = "https://github.com/bosunski/laravel-workers-adapter"
 publish = false
 
+[package.metadata.workers]
+framework-tag = "workers-v0.2.0.1"
+
 [features]
 commands = ["dep:laravel-native", "dep:toml", "dep:serde_json"]
 entrypoint-build = ["dep:serde_json"]
@@ -41,7 +44,7 @@ tracing = { version = "0.1", optional = true }
 tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"], optional = true }
 inertia = { package = "inertia-laravel-rust", version = "0.1.1", default-features = false, optional = true }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "5c6406a7bfec9d48bb05507d801a2925dd0091f6", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "16a0283d3285f29b97d2b69115f85f09ffd1d993", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
 serde-wasm-bindgen = { version = "0.6", optional = true }
 serde_json = { version = "1", optional = true }

@@ -2,6 +2,12 @@
 
 `laravel-workers` boots an application's existing Laravel configuration, dispatches incoming Worker requests to the Laravel router, and installs Workers Fetch for Laravel's outbound HTTP client. The app supplies its Worker entry point, Wrangler configuration, and application settings.
 
+## Project status
+
+This is an experimental, independent integration for Laravel for Rust on Cloudflare Workers. The adapter implements Cloudflare bindings. Its maintained framework fork supplies the JavaScript Wasm runtime and framework extension points. The Laravel 0.2 line is supported through the matching revisions listed in [adapter releases](https://github.com/bosunski/laravel-workers-adapter/releases).
+
+Report Workers compatibility issues here. For an issue that also affects upstream Laravel, use the [upstream issue tracker](https://github.com/laravel/rust-framework/issues). See [Releasing](RELEASING.md) for the upgrade checks and how to roll back.
+
 ## Add Workers to an existing app
 
 On the native side, use Laravel Rust 0.2.0 and add this crate with the
@@ -35,15 +41,14 @@ Add the adapter and the matching Laravel Rust revision to your Worker's `Cargo.t
 
 ```toml
 [dependencies]
-laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter" }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "5c6406a7bfec9d48bb05507d801a2925dd0091f6", default-features = false }
+laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter", tag = "v0.1.0" }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "16a0283d3285f29b97d2b69115f85f09ffd1d993", default-features = false }
 worker = { version = "=0.9.0", features = ["http"] }
 ```
 
 Enable the adapter features your app uses. For example, add `features = ["inertia-ssr"]` to the
 `laravel-workers` dependency when providing a server-side renderer. Use the same Laravel Rust Git
-revision in the app and the adapter so their framework types match. The adapter currently depends
-on a framework fork for Wasm support and extension points.
+revision in the app and the adapter so their framework types match.
 
 ## Official Inertia starter
 
@@ -247,7 +252,7 @@ Laravel statements as one atomic operation on D1 or Durable Object SQLite.
 
 For D1 sessions, use `WorkerBindings::database_sessions` with your Laravel D1 connection name. Use Laravel's migration runner to install the `sessions` schema.
 On the current framework revision, create the schema in a `MigrationPlan` since the
-`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/5c6406a7bfec9d48bb05507d801a2925dd0091f6/docs/session.md#the-database-session-table)
+`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/16a0283d3285f29b97d2b69115f85f09ffd1d993/docs/session.md#the-database-session-table)
 
 Laravel rejects `begin()` and `transaction()` on D1 and Durable Object SQLite connections registered by this adapter.
 Use `execute_sqlite_batch` when you can prepare all statements up front. If a write depends on
