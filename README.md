@@ -2,7 +2,7 @@
 
 > [!WARNING]
 > This is an experimental, independent integration for Laravel Rust. It
-> supports Laravel Rust `0.2.0` and uses the maintained `workers-v0.2.0.2`
+> supports Laravel Rust `0.3.0` and uses the maintained `workers-v0.3.0.1`
 > framework fork for Wasm builds.
 
 `laravel-workers` runs an existing Laravel Rust app on Cloudflare Workers.
@@ -10,7 +10,7 @@ Incoming requests go through your app's Laravel router.
 
 ## Add Workers to an existing app
 
-You need a Laravel Rust 0.2.0 app from crates.io that already runs natively,
+You need a Laravel Rust 0.3.0 app from crates.io that already runs natively,
 [rustup](https://rustup.rs/), Node.js 24 with npm, and the
 [Laravel CLI](https://laravel.com/rust/docs/installation#installing-the-laravel-cli).
 Check that `laravel --version` prints `Laravel CLI` followed by a version.
@@ -124,6 +124,14 @@ curl -i http://localhost:8787/health
 
 Expect HTTP 200 and your usual route response. If you run Laravel commands
 through Cargo, use `cargo run -- workers:dev` from the app root.
+
+### Upgrade from Laravel 0.2
+
+Upgrade the native app to Laravel 0.3.0 and update its adapter dependency.
+For an existing Worker, update both the adapter revision and the Laravel fork
+revision in `workers/Cargo.toml`, then rerun `laravel workers:dev` to refresh
+the Worker lockfile. Setup keeps existing manifests. Apps staying on Laravel
+0.2.0 can use [adapter v0.1.0](https://github.com/bosunski/laravel-workers-adapter/releases/tag/v0.1.0).
 
 ### Next steps
 
@@ -308,7 +316,7 @@ Use the same catalog for the app and object. Each object has its own ledger.
 
 #### Database sessions
 
-Add the [Laravel sessions table](https://github.com/bosunski/rust-framework/blob/e12840b74800230889f7c7923524c6403b199b15/docs/session.md#the-database-session-table)
+Add the [Laravel sessions table](https://github.com/bosunski/rust-framework/blob/d7b6faf8bdab6d6f6dd4d6a47cee68b0b4c97012/docs/session.md#the-database-session-table)
 to the catalog using `MigrationPlan`. The built-in `session::table!()`
 opens an interactive transaction, which D1 does not support.
 
@@ -740,7 +748,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter", branch = "main" }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "e12840b74800230889f7c7923524c6403b199b15", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "d7b6faf8bdab6d6f6dd4d6a47cee68b0b4c97012", default-features = false }
 worker = { version = "=0.9.0", features = ["http"] }
 ```
 

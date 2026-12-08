@@ -8,7 +8,7 @@ repository = "https://github.com/bosunski/laravel-workers-adapter"
 publish = false
 
 [package.metadata.workers]
-framework-tag = "workers-v0.2.0.2"
+framework-tag = "workers-v0.3.0.1"
 
 [features]
 commands = ["dep:laravel-native", "dep:toml", "dep:serde_json"]
@@ -26,7 +26,7 @@ telemetry = ["dep:http-body", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep
 workflows = ["dep:serde", "dep:serde_json", "dep:serde-wasm-bindgen", "dep:wasm-bindgen"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-laravel-native = { package = "laravel-rust", version = "=0.2.0", default-features = false, optional = true }
+laravel-native = { package = "laravel-rust", version = "=0.3.0", default-features = false, optional = true }
 toml = { version = "1", optional = true }
 laravel-vite-rust = { version = "=0.1.1", optional = true }
 serde_json = { version = "1", optional = true }
@@ -44,7 +44,7 @@ tracing = { version = "0.1", optional = true }
 tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"], optional = true }
 inertia = { package = "inertia-laravel-rust", version = "0.1.1", default-features = false, optional = true }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "e12840b74800230889f7c7923524c6403b199b15", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "d7b6faf8bdab6d6f6dd4d6a47cee68b0b4c97012", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
 serde-wasm-bindgen = { version = "0.6", optional = true }
 serde_json = { version = "1", optional = true }
