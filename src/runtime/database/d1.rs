@@ -1,20 +1,120 @@
-use std::cell::Cell;
+use std::{cell::Cell, sync::Arc};
 
+use futures_util::future::BoxFuture;
 use laravel::Application;
-use laravel::db::{D1Connections, Migrations, Migrator, connection};
+use laravel::db::{
+    DatabaseError, Migrations, Migrator, SqliteBinding, SqliteResponse, SqliteStatement, connection,
+};
 use laravel::foundation::ApplicationBuilder;
-use sqlx_cloudflare_d1::D1Connection;
-use worker::{Env, ScheduledEvent};
+use wasm_bindgen::{JsCast, JsValue};
+use worker::{
+    D1Database, D1PreparedStatement, Env, ScheduledEvent,
+    send::{SendFuture, SendWrapper},
+};
 
+use super::{binding_error, from_worker_cell, to_worker_cell};
 use crate::runtime::http::incoming::with_workers_fetch;
 use crate::worker_error;
 
-/// Resolve Laravel's configured `d1://BINDING` connections from this Worker invocation.
-pub fn d1_connections(env: Env) -> D1Connections {
-    D1Connections::new(move |binding| {
-        D1Connection::from_env(&env, binding)
-            .map_err(|error| laravel::Error::msg(error.to_string()))
-    })
+/// A SQLite database supplied by a D1 binding.
+#[derive(Clone)]
+pub struct D1Sqlite(Arc<SendWrapper<D1Database>>);
+
+impl D1Sqlite {
+    pub fn new(database: D1Database) -> Self {
+        Self(Arc::new(SendWrapper::new(database)))
+    }
+
+    fn prepare(&self, statement: SqliteStatement) -> Result<D1PreparedStatement, DatabaseError> {
+        let bindings = statement
+            .bindings
+            .into_iter()
+            .map(|cell| to_worker_cell(cell).map(JsValue::from))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.0
+            .prepare(statement.sql)
+            .bind(&bindings)
+            .map_err(binding_error)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct D1Cell(#[serde(with = "serde_wasm_bindgen::preserve")] JsValue);
+
+impl SqliteBinding for D1Sqlite {
+    fn execute(
+        &self,
+        statement: SqliteStatement,
+    ) -> BoxFuture<'_, Result<SqliteResponse, DatabaseError>> {
+        Box::pin(SendFuture::new(async move {
+            let result = self
+                .prepare(statement)?
+                .all()
+                .await
+                .map_err(binding_error)?;
+            let meta = result.meta().map_err(binding_error)?;
+            Ok(SqliteResponse {
+                rows_affected: meta
+                    .as_ref()
+                    .and_then(|meta| meta.changes)
+                    .unwrap_or_default() as u64,
+                last_insert_id: meta.and_then(|meta| meta.last_row_id),
+                ..SqliteResponse::default()
+            })
+        }))
+    }
+
+    fn query(
+        &self,
+        statement: SqliteStatement,
+    ) -> BoxFuture<'_, Result<SqliteResponse, DatabaseError>> {
+        Box::pin(SendFuture::new(async move {
+            let (columns, rows) = self
+                .prepare(statement)?
+                .raw_with_column_names::<D1Cell>()
+                .await
+                .map_err(binding_error)?;
+            let rows = rows
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|D1Cell(value)| {
+                            if let Some(array) = value.dyn_ref::<js_sys::Array>() {
+                                return serde_wasm_bindgen::from_value::<Vec<u8>>(
+                                    array.clone().into(),
+                                )
+                                .map(laravel::db::SqliteCell::Blob)
+                                .map_err(binding_error);
+                            }
+                            worker::SqlStorageValue::try_from(value)
+                                .map(from_worker_cell)
+                                .map_err(binding_error)
+                        })
+                        .collect()
+                })
+                .collect::<Result<Vec<Vec<_>>, _>>()?;
+            Ok(SqliteResponse {
+                rows_affected: rows.len() as u64,
+                columns,
+                rows,
+                last_insert_id: None,
+            })
+        }))
+    }
+
+    fn batch(&self, statements: Vec<SqliteStatement>) -> BoxFuture<'_, Result<(), DatabaseError>> {
+        Box::pin(SendFuture::new(async move {
+            if statements.is_empty() {
+                return Ok(());
+            }
+            let statements = statements
+                .into_iter()
+                .map(|statement| self.prepare(statement))
+                .collect::<Result<_, _>>()?;
+            self.0.batch(statements).await.map_err(binding_error)?;
+            Ok(())
+        }))
+    }
 }
 
 /// Boots a Laravel application and runs its primary D1 migrations once per isolate.
@@ -41,15 +141,15 @@ impl D1Migrations {
             app.scope(async || {
                 let catalog = laravel::resolve::<Migrations>().await?;
                 let db = connection(self.connection)?;
-                let selected = catalog.for_connection(
+                let migrations = catalog.for_connection(
                     self.connection,
                     laravel::config().database.default == self.connection,
                 );
-                let migrator = Migrator::new(db, &selected);
-                if migrator.migrate(|_| {}).await.is_err() {
-                    // A concurrent isolate may have recorded the migration first.
-                    migrator.migrate(|_| {}).await?;
-                }
+                let migrator = Migrator {
+                    connection: db,
+                    migrations: &migrations,
+                };
+                migrator.migrate(|_| {}).await?;
                 Ok::<_, laravel::Error>(())
             })
             .await

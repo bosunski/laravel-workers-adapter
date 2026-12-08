@@ -4,7 +4,7 @@ mod declaration;
 
 pub use crate::durable_object;
 pub use application::DurableLaravel;
-pub use connection::do_connections;
+pub use connection::DurableSqlite;
 
 use wasm_bindgen::prelude::*;
 
