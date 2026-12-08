@@ -137,17 +137,17 @@ Enable the Cargo features your app uses on the `laravel-workers` dependency in
 `workers/Cargo.toml`. Examples that use `WorkerBindings` extend the builder in
 `workers/entry.rs`. Match their binding names to `workers/wrangler.jsonc`.
 
-| Cargo feature | Application setup |
-| --- | --- |
-| `inertia-ssr` | [Inertia server rendering](#inertia-server-rendering) |
-| `d1-database` | [D1 models, migrations, and database sessions](#d1-and-sqlite) |
-| `do-database` | [Durable Object SQLite, HTTP, and RPC](#durable-objects-with-http-and-rpc) |
-| `r2-storage` | [R2 filesystem disks](#r2-storage) |
-| `email` | [Email Sending transport](#email) |
-| `broadcasting` | [Broadcasting over WebSockets](#broadcasting) |
-| `workflows` | [Durable workflows](#workflows) |
-| `queues` | [Queue connections and consumers](#queues-and-cron) |
-| `telemetry` | [Request and queue tracing](#telemetry) |
+| Integration | App code | Worker wiring |
+| --- | --- | --- |
+| [D1 and SQLite](#d1-and-sqlite) | Laravel models, query builder, and migrations | `d1-database` binds D1 as a Laravel database connection. |
+| [Durable Object SQLite](#durable-objects-with-http-and-rpc) | Laravel models and queries inside the object. App callers use its typed RPC or HTTP client. | `do-database` opens the object's SQLite as a Laravel connection. |
+| [R2 storage](#r2-storage) | `laravel::storage::disk("uploads")` | `r2-storage` registers R2 as a Laravel filesystem disk. |
+| [Email](#email) | Laravel mailables and `mail::to(...).send(...)` | `email` supplies a Laravel mail transport backed by Email Sending. |
+| [Queues](#queues-and-cron) | Laravel jobs and `.dispatch()` | `queues` supplies the Laravel driver and hands Cloudflare deliveries to Laravel's job runner. |
+| [Broadcasting](#broadcasting) | Laravel broadcast events and `.dispatch()` | `broadcasting` supplies the connection and forwards authorized WebSocket subscriptions to a Durable Object. |
+| [Workflows](#workflows) | Laravel `#[workflow]` handlers and `Run` steps. Start runs and deliver events with adapter helpers. | `workflows` connects the Laravel handler to a Cloudflare Workflow entry point. |
+| [Inertia](#inertia-server-rendering) | Laravel Inertia middleware and pages | `inertia-ssr` calls the Worker-bundled renderer. |
+| [Telemetry](#telemetry) | Laravel spans and application logs | `telemetry` exports spans to an HTTP/JSON OTLP collector. |
 
 ### HTTP transport
 
@@ -244,10 +244,9 @@ Inertia middleware.
 
 ### D1 and SQLite
 
-#### Connect D1 and run migrations
+#### Register D1 in Wrangler and Laravel
 
-Enable `d1-database`. In `workers/wrangler.jsonc`, bind your database as
-`DB`. Use the name and ID of your own database.
+Enable `d1-database` and add your database to `workers/wrangler.jsonc`.
 
 ```jsonc
 "d1_databases": [
@@ -255,68 +254,96 @@ Enable `d1-database`. In `workers/wrangler.jsonc`, bind your database as
 ]
 ```
 
-In the fetch handler, register `DB` as the
-[`d1` Laravel connection](https://laravel.com/rust/docs/database).
+In `workers/entry.rs`, map `DB` to Laravel's default connection, `d1`.
+Pass the request through the migration runner so Laravel applies the
+schema before serving it.
 
 ```rust
-let app = laravel_workers::WorkerBindings::new(app, &env)
-    .d1("d1", "DB")?
-    .finish();
+use laravel_workers::{WorkerBindings, database::D1Migrations};
 
-laravel_workers::database::D1Migrations::new("d1")
-    .fetch(app, request, env)
-    .await?
-    .try_into()
+// In the existing fetch handler, after configuring the app.
+let app = WorkerBindings::new(app, &env).d1("d1", "DB")?.finish();
+
+D1Migrations::new("d1").fetch(app, request, env).await?.try_into()
 ```
 
-The migration runner applies the app's registered migrations before handling
-requests. [Complete D1 binding and fetch example](tests/fixtures/worker-d1/)
-
-#### Target a Durable Object database
-
-Use `MigrationPlan` for D1 and Durable Object SQLite migrations. Pass the same
-catalog to the Worker app and the Durable Object. Untagged migrations run on
-the primary database. Tag an object migration with its Laravel connection
-name so each object applies it and records it in its own SQLite ledger.
+#### Write the migration and query in Laravel
 
 ```rust
+// database/migrations/2026_12_08_000000_create_labels.rs
 use laravel::{Result, db::MigrationPlan};
 
-#[laravel::db::migration(connection = "timeline")]
 pub fn migrate(plan: &mut MigrationPlan<'_>) -> Result<()> {
-    plan.create("timeline_entries", |table| {
-        table.string("id").primary();
+    plan.create("labels", |table| {
+        table.string("key").primary();
     })
 }
 ```
 
-Use the same `timeline` name in the object definition or `DurableLaravel::new`.
-[Complete timeline migration](examples/two-durable-objects/migrations/2026_12_04_000001_create_timeline_entries.rs)
+If your builder doesn't already register migrations for Wasm, add the
+catalog before calling `D1Migrations::fetch`. The path starts at the Worker
+manifest in `workers/`.
+
+```rust
+// In workers/entry.rs.
+let app = app.with_migrations(laravel::db::migrations!("../database/migrations"));
+```
+
+```rust
+// In a Laravel handler.
+let count = laravel::db::table("labels").count().await?;
+```
+
+#### Target a Durable Object database
+
+To run a migration on a [Durable Object connection](#declare-a-class),
+tag it above `pub fn migrate`. Untagged migrations run on the primary
+database. Both use a `MigrationPlan`.
+
+```rust
+#[laravel::db::migration(connection = "inbox")]
+```
+
+Use the same catalog for the app and object. Each object has its own ledger.
 
 #### Database sessions
 
-Laravel's [database session driver](https://laravel.com/rust/docs/session) can
-use the same D1 connection.
+Add the [Laravel sessions table](https://github.com/bosunski/rust-framework/blob/e12840b74800230889f7c7923524c6403b199b15/docs/session.md#the-database-session-table)
+to the catalog using `MigrationPlan`. The built-in `session::table!()`
+opens an interactive transaction, which D1 does not support.
 
 ```rust
-let app = laravel_workers::WorkerBindings::new(app, &env)
+let app = WorkerBindings::new(app, &env)
     .d1("d1", "DB")?
     .database_sessions("d1")
     .finish();
 ```
 
-Add the `sessions` table to your Laravel migration catalog so it exists before
-the session driver runs. Use `MigrationPlan` to define it because
-`session::table!()` uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/e12840b74800230889f7c7923524c6403b199b15/docs/session.md#the-database-session-table)
-
 #### Atomic writes
 
-D1 and Durable Object SQLite connections reject Laravel's `begin()` and
-`transaction()`. Pass prepared statements to `execute_sqlite_batch` to run
-them atomically. Put write conditions in SQL and check affected rows. An
-`UPDATE` matching zero rows still lets the batch commit. If Rust must choose
-the next statement while the transaction is open, use a database that supports
-interactive transactions. [D1 batch semantics](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch)
+Run both inserts through the Laravel connection as one batch. If either
+fails, SQLite rolls both back.
+
+```rust
+use laravel::db::{SqliteCell, SqliteStatement, connection};
+
+connection("d1")?
+    .execute_sqlite_batch(
+        ["ready", "archived"]
+            .map(|key| SqliteStatement {
+                sql: "INSERT INTO labels (key) VALUES (?)".into(),
+                bindings: vec![SqliteCell::Text(key.into())],
+            })
+            .into(),
+    )
+    .await?;
+```
+
+A duplicate key fails the batch. An `UPDATE` matching zero rows still
+succeeds. D1 and the adapter's Durable Object SQLite connections reject
+`begin()` and `transaction()`. Use a database with interactive transactions
+when Rust must choose the next statement while the transaction is open.
+[D1 batch semantics](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch)
 
 ### Durable Objects with HTTP and RPC
 
@@ -395,8 +422,6 @@ call `WorkspaceInbox::forward(name, request)` from the forwarding
 middleware. Register the corresponding routes as web routes inside the
 object if they need Laravel's session and CSRF middleware.
 
-[Test both HTTP and RPC in Wrangler](examples/two-durable-objects/)
-
 #### Write a custom Durable Object handler
 
 Enable `do-database` and construct a `DurableLaravel` once per SQLite-backed object.
@@ -420,6 +445,14 @@ migration filenames when adding new migrations.
 
 ### R2 storage
 
+App code writes through the [Laravel disk](https://laravel.com/rust/docs/filesystem).
+
+```rust
+laravel::storage::disk("uploads")?
+    .put("reports/latest.csv", report_csv)
+    .await?;
+```
+
 Enable `r2-storage`. In `workers/wrangler.jsonc`, point the `UPLOADS` binding
 at your bucket.
 
@@ -429,8 +462,7 @@ at your bucket.
 ]
 ```
 
-In `workers/entry.rs`, map that binding to the `uploads`
-[Laravel disk](https://laravel.com/rust/docs/filesystem).
+In `workers/entry.rs`, register the binding as the `uploads` disk.
 
 ```rust
 let app = laravel_workers::WorkerBindings::new(app, &env)
@@ -445,13 +477,18 @@ signed route, attach your signer with
 
 ### Email
 
-Enable `email` and add a Cloudflare Email Sending binding named `MAIL`.
-Wrap it in the adapter transport when registering a
-[custom Laravel mailer](https://laravel.com/rust/docs/mail).
+Send through Laravel, selecting the mailer configured for Workers.
 
 ```rust
-let transport = laravel_workers::email::WorkersMail::new(env.send_email("MAIL")?);
+laravel::mail::to(recipient)
+    .mailer("workers")
+    .send(mailable)
+    .await?;
 ```
+
+Enable `email`, bind Cloudflare Email Sending as `MAIL`, and register
+`WorkersMail::new(env.send_email("MAIL")?)` as the transport for the
+[custom Laravel mailer](https://laravel.com/rust/docs/mail) named `workers`.
 
 Send one mailable per To recipient. The binding transport rejects Cc, Bcc,
 and provider tags.
@@ -459,6 +496,13 @@ and provider tags.
 ### Queues and Cron
 
 #### Queue jobs
+
+Dispatch your [Laravel job](https://laravel.com/rust/docs/queues#dispatching-jobs)
+as usual. The registered driver sets Cloudflare Queues as the default connection.
+
+```rust
+GenerateReport { report_id }.dispatch().await?;
+```
 
 Enable `queues` and point both Wrangler entries at your queue.
 
@@ -484,23 +528,40 @@ the consumer dispatches jobs through the registered driver.
 
 #### Run scheduled tasks
 
-Declare the timetable in `workers/wrangler.jsonc`. This example sends a
-Cron event once a minute.
+Cloudflare ticks every minute. Laravel decides which tasks are due.
 
 ```jsonc
+// workers/wrangler.jsonc
 "triggers": { "crons": ["* * * * *"] }
 ```
 
-Add `wasm-bindgen = "0.2"` to the Worker dependencies and export
-`laravel_workers::scheduled_event!(tick)`. In
-`tick(event: ScheduledEvent, env: Env)`, build the application's
-configuration and call `laravel_workers::schedule::scheduled(app, event).await`.
-Laravel runs the tasks due at Cloudflare's trigger time, available through
-`schedule::ScheduledAt`.
+Add `wasm-bindgen = "0.2"` under `[dependencies]` in `workers/Cargo.toml`, then export the Cron
+handler in `workers/entry.rs`. Register your existing Laravel async task
+with `schedule.call` and reuse the app's normal builder.
 
-If these handlers use D1, call the matching `D1Migrations::consume` or
-`scheduled` method to prepare the database before Laravel runs the job or
-scheduled task.
+```rust
+use worker::{Env, ScheduledEvent};
+
+laravel_workers::scheduled_event!(tick);
+
+async fn tick(event: ScheduledEvent, env: Env) -> worker::Result<()> {
+    let app = laravel_workers::starter::configure(
+        crate::configure(),
+        &env,
+        "https://app.example",
+    )?;
+    let app = app.with_schedule(|schedule, _| {
+        schedule.call(crate::actions::refresh_catalog).hourly();
+    });
+
+    laravel_workers::schedule::scheduled(app, event).await
+}
+```
+
+Set `APP_URL` to your public URL if a task generates links. For D1, register
+the connection on the builder and replace the final call with
+`D1Migrations::new("d1").scheduled(app, event).await` so migrations run before
+the task. [Laravel scheduling](https://laravel.com/rust/docs/scheduling)
 
 ### Generate JavaScript class exports
 
@@ -523,6 +584,16 @@ laravel_workers::entrypoint_build::Entrypoint::new("./build/worker/shim.mjs")
 - Add `/.entry.mjs` to `workers/.gitignore` because the build regenerates it.
 
 ### Broadcasting
+
+#### Publish a Laravel event
+
+Select the adapter-backed `workers` connection when broadcasting an event.
+
+```rust
+laravel::broadcast::event(ReportReady { report_id })
+    .via("workers")
+    .await?;
+```
 
 #### Register a connection and authorize subscriptions
 
@@ -565,9 +636,15 @@ trusted ID your app assigned to that connection.
 
 ### Workflows
 
+Write the handler with Laravel's `#[workflow]` and `Run::step_with`.
+Cloudflare owns run creation and signals, so use the adapter's
+[`ensure_started` and `signal` helpers](#start-and-signal-a-run) for those
+operations. Laravel's queue-backed workflow start API does not start a
+Cloudflare run.
+
 #### Register and bind a workflow
 
-Enable `workflows` and register the handler in a plain Laravel route file.
+Enable `workflows` and register the Laravel handler in a plain route file.
 
 ```rust
 routing.routes(|route| {
@@ -617,7 +694,7 @@ signal(&env, "FOLLOWUP", run_id, "acknowledged", payload).await?;
 ```
 
 If Cloudflare omits the instance ID, use the export's `runId` option to
-read it from the payload. [Test two workflow handlers locally](examples/two-workflows/)
+read it from the payload.
 
 #### Customize the step runner
 
