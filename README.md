@@ -1,56 +1,157 @@
 # Laravel Rust on Cloudflare Workers
 
-`laravel-workers` boots an application's existing Laravel configuration, dispatches incoming Worker requests to the Laravel router, and installs Workers Fetch for Laravel's outbound HTTP client. The app supplies its Worker entry point, Wrangler configuration, and application settings.
+> [!WARNING]
+> This is an experimental, independent integration for Laravel Rust. Adapter `v0.1.0`
+> supports Laravel Rust `0.2.0` and uses the maintained `workers-v0.2.0.2`
+> framework fork for Wasm builds. [Adapter releases](https://github.com/bosunski/laravel-workers-adapter/releases)
 
-## Project status
-
-This is an experimental, independent integration for Laravel for Rust on Cloudflare Workers. The adapter implements Cloudflare bindings. Its maintained framework fork supplies the JavaScript Wasm runtime and framework extension points. The Laravel 0.2 line is supported through the matching revisions listed in [adapter releases](https://github.com/bosunski/laravel-workers-adapter/releases).
-
-Report Workers compatibility issues here. For an issue that also affects upstream Laravel, use the [upstream issue tracker](https://github.com/laravel/rust-framework/issues). See [Releasing](RELEASING.md) for the upgrade checks and how to roll back.
+`laravel-workers` runs an existing Laravel Rust app on Cloudflare Workers.
+It sends incoming requests to the Laravel router and uses Workers Fetch for
+outbound HTTP. Enable the Cargo features for the Cloudflare bindings your app uses.
 
 ## Add Workers to an existing app
 
-On the native side, use Laravel Rust 0.2.0 and add this crate with the
-`commands` feature. Register its provider in your existing application builder:
+Start from an app using Laravel Rust 0.2.0 from crates.io with a project
+`Cargo.toml`, an exported `configure()` in `src/lib.rs`, and a working native
+console. Install rustup and Node.js 24 for local Workers development.
+
+Add the adapter to the native app.
+
+```sh
+cargo add laravel-workers --git https://github.com/bosunski/laravel-workers-adapter --tag v0.1.0 --features commands
+```
+
+Register the provider in the app's existing builder. The Worker build reuses
+this builder, so guard the console provider for native builds.
 
 ```rust
 .with_providers(|providers| {
+    #[cfg(not(target_arch = "wasm32"))]
     providers.add(laravel_workers::WorkersCommands);
 })
 ```
 
+From the app root, check the project, preview the generated files, then apply
+setup.
+
 ```sh
-laravel workers:doctor
-laravel workers:setup --name my-app --dry-run
-laravel workers:setup --name my-app
-laravel workers:dev
+cargo run -- workers:doctor
+cargo run -- workers:setup --name my-app --dry-run
+cargo run -- workers:setup --name my-app
 ```
 
-The commands target apps with a Cargo manifest and an exported `configure()`.
-Setup proposes a Worker manifest, Wrangler config, and an entry that calls the
-existing Laravel builder. It preserves files already present. Enable optional
-adapter features with `--adapter-features`, such as `r2-storage`. Review the
-Worker manifest for native-only dependencies and configure your own bindings.
+Setup adds a separate Worker manifest with the matching Wasm framework pin, a
+Wrangler config, and an entry point that calls the existing Laravel builder.
+It preserves existing files. Use `--adapter-features` to enable features such as
+`r2-storage`. Review the generated manifest for native-only dependencies, supply
+any required bindings, and make sure the configured assets directory exists.
 
-`workers:dev` runs Wrangler locally, with a persistent local session key.
-Wrangler builds the app from `workers/Cargo.toml` when you start or edit it.
+```sh
+cargo run -- workers:dev
+```
+
+This starts Wrangler locally and creates a persistent local `APP_KEY` if
+`workers/.dev.vars` is missing. Open the URL Wrangler prints, usually
+`http://localhost:8787`, and visit an existing Laravel route to confirm it works.
+
+If you already have a Wrangler project, follow [manual Worker setup](#manual-worker-setup).
 
 ## Manual Worker setup
 
-Add the adapter and the matching Laravel Rust revision to your Worker's `Cargo.toml`:
+Add the adapter and the matching Laravel Rust revision to your Worker's
+`Cargo.toml`. Use the same Laravel Rust Git source and revision as the adapter
+so Cargo uses the same framework types.
 
 ```toml
+[lib]
+crate-type = ["cdylib"]
+
 [dependencies]
 laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter", tag = "v0.1.0" }
 laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "e12840b74800230889f7c7923524c6403b199b15", default-features = false }
 worker = { version = "=0.9.0", features = ["http"] }
 ```
 
-Enable the adapter features your app uses. For example, add `features = ["inertia-ssr"]` to the
-`laravel-workers` dependency when providing a server-side renderer. Use the same Laravel Rust Git
-revision in the app and the adapter so their framework types match.
+Add the fetch handler to the Worker library. Here `crate::configure()` is the
+app's existing function that returns its Laravel `ApplicationBuilder`. In a
+separate Worker crate, use the app library's exported function.
 
-## Official Inertia starter
+```rust
+use worker::{Context, Env, HttpRequest, Response, event};
+
+#[event(fetch)]
+async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<Response> {
+    let origin = laravel_workers::starter::request_origin(&request)?;
+    let app = laravel_workers::starter::configure_with_env(crate::configure(), &env, &origin, &[])?;
+    let app = laravel_workers::WorkerBindings::new(app, &env).finish();
+    laravel_workers::fetch(app, request, env).await?.try_into()
+}
+```
+
+Set `main` to the Wasm shim in the Wrangler config beside the Worker manifest.
+If you have a JavaScript entry point, import the shim there and use that file
+as `main`. Keep your app's existing Wrangler compatibility date and bindings.
+
+```jsonc
+{
+  "name": "my-app",
+  "main": "build/worker/shim.mjs",
+  "compatibility_date": "2026-12-02",
+  "build": { "command": "worker-build --release" }
+}
+```
+
+The fetch handler expects an `APP_KEY` secret. From the native app, run
+`cargo run -- key:generate --show` and save the result as `APP_KEY=<key>` in
+a local, ignored `.dev.vars` file beside the Wrangler config.
+
+With worker-build 0.9.0 and Wrangler 4.170.0 on PATH, start Wrangler from the
+Worker directory. Wrangler builds for `wasm32-unknown-unknown`.
+
+```sh
+wrangler dev --local
+```
+
+Open an existing Laravel route at the URL Wrangler prints. Set `APP_KEY` with
+`wrangler secret put APP_KEY` for the deployed Worker.
+
+## Integrations
+
+Enable each feature on the adapter dependency in the Worker manifest.
+
+| Cargo feature | Application setup |
+| --- | --- |
+| `inertia-ssr` | [Inertia server rendering](#inertia-server-rendering) |
+| `d1-database` | [D1 models, migrations, and database sessions](#d1-and-sqlite) |
+| `do-database` | [Durable Object SQLite, HTTP, and RPC](#durable-objects-with-http-and-rpc) |
+| `r2-storage` | [R2 filesystem disks](#r2-storage) |
+| `email` | [Email Sending transport](#email) |
+| `broadcasting` | [Broadcasting over WebSockets](#broadcasting) |
+| `workflows` | [Durable workflows](#workflows) |
+| `queues` | [Queue connections and consumers](#queues-and-cron) |
+| `telemetry` | [Request and queue tracing](#telemetry) |
+
+### HTTP transport
+
+Laravel handlers can read the raw Worker `Env` from request extensions or the
+service container. Use `WorkerBindings` to map Wrangler bindings to Laravel
+drivers.
+
+The Workers transport handles Laravel HTTP client requests with in-memory
+bodies. It passes redirects to the caller and cancels abandoned requests and
+response streams. Override Laravel's default HTTP client through service
+registration, or use `dispatch` with an application configured elsewhere.
+
+### Inertia server rendering
+
+Build and import the JavaScript renderer in the app, then register
+`laravel_workers::inertia::WorkersSsr::new(render_page)` in the Inertia
+middleware. The renderer takes the page object and resolves to
+`{ head: string[], body: string }`. Inertia falls back to client rendering if
+SSR fails. Keep the renderer and browser bundle on the same components. The
+app supplies the template, asset version, and Wrangler static assets.
+
+#### Use the Laravel Inertia starter
 
 For the starter layout, enable `inertia-ssr` and `vite` on the Worker dependency,
 and use the same adapter revision with `vite-build` as a build dependency.
@@ -82,110 +183,30 @@ Keep the app's other plugins in place. The
 `vite build --ssr --mode workers-ssr` build writes `workers/.ssr/render.mjs`,
 which the Rust helper loads. Native builds use the standard Inertia plugin.
 
-## Worker entry point
+### D1 and SQLite
 
-```rust
-use laravel::axum::response::Response;
-use worker::{Context, Env, HttpRequest, event};
+With `d1-database` enabled, use `WorkerBindings::d1` for the shared database
+connection and `database::D1Migrations` to run the application's registered
+migrations on first boot.
 
-#[event(fetch)]
-async fn fetch(request: HttpRequest, env: Env, _context: Context) -> worker::Result<Response> {
-    let app = crate::configure_for_workers(&env)?;
-    laravel_workers::fetch(app, request, env).await
-}
-```
+Pass the same migration catalog to the Worker application and `DurableLaravel`. Tag an object migration
+with `#[laravel::db::migration(connection = "timeline")]`, using the Laravel connection name you pass
+to `DurableLaravel::new`. The unmarked migrations run on the primary database. Each object runs the
+migrations for its named connection and records them in its own SQLite ledger. Use `MigrationPlan`
+for D1 and Durable Object SQLite migrations.
 
-In this example, the app provides `configure_for_workers`, which returns its `ApplicationBuilder` with Worker environment settings applied. Route handlers can retrieve `Env` from Laravel's request extensions. Use `WorkerBindings` to map your Wrangler bindings to Laravel drivers. The raw `Env` is also available in the service container. The deployment still compiles the app for `wasm32-unknown-unknown` and uses Wrangler to run the bundled Worker.
+For D1 sessions, use `WorkerBindings::database_sessions` with your Laravel D1 connection name. Use Laravel's migration runner to install the `sessions` schema.
+On the current framework revision, create the schema in a `MigrationPlan` since the
+`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/e12840b74800230889f7c7923524c6403b199b15/docs/session.md#the-database-session-table)
 
-| Cargo feature | Application setup |
-| --- | --- |
-| `inertia-ssr` | Build and import the JavaScript renderer in the app, then register `laravel_workers::inertia::WorkersSsr::new(render_page)` in the Inertia middleware. |
-| `d1-database` | Use `WorkerBindings::d1` for the primary database and `database::D1Migrations` to run the application's registered migrations on first boot. |
-| `do-database` | Use `durable_database::DurableLaravel` to serve Laravel HTTP routes or run trusted RPC handlers on the object's SQLite connection. |
-| `r2-storage` | Use `WorkerBindings::r2_disk` for a named Laravel filesystem disk. |
-| `email` | Register `email::WorkersMail` as a Laravel mail transport and supply an Email Sending binding. Each mailable must have one To recipient and no Cc, Bcc, or provider tags. |
-| `broadcasting` | Use `WorkerBindings::broadcast` for a named Laravel broadcast connection. The adapter provides a WebSocket receiver for the bound Durable Object. |
-| `workflows` | Boot a Laravel application in the Workflow entrypoint, then invoke a `#[workflow]` handler with `laravel::workflow::execute` and `workflow::WorkersSteps`. The app creates and addresses Cloudflare runs. |
-| `queues` | Use `WorkerBindings::queue` for the default queue connection and call `queue::consume` with the booted application in the Worker queue event. |
-| `telemetry` | Use `telemetry::WorkersTelemetry` to export request and queue traces to an HTTP/JSON OTLP collector. |
+Laravel rejects `begin()` and `transaction()` on D1 and Durable Object SQLite connections registered by this adapter.
+Use `execute_sqlite_batch` to run prepared Laravel statements as one atomic operation. If a write depends on
+the current database state, express the condition in SQL and check what changed. A conditional
+`UPDATE` that matches zero rows succeeds, so it leaves other statements in the batch eligible
+to commit. Use a database with interactive transactions when Rust must decide the next statement
+while the transaction is open. [D1 batch semantics](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch)
 
-The Inertia renderer receives the page object and resolves to `{ head: string[], body: string }`. Inertia renders on the client when SSR fails. Keep the renderer and browser bundle on the same components. The app controls its template, asset version, and Wrangler static assets.
-
-The Workers transport handles Laravel HTTP client requests with in-memory bodies. It passes redirects to the caller and cancels abandoned requests and response streams. The app can override Laravel's default HTTP client using normal service registration, or use `dispatch` with an application configured elsewhere.
-
-Use `scheduled_event!` to export a Cron callback and `schedule::scheduled(application, event)` to run Laravel's due tasks. The D1 integration also provides `D1Migrations::fetch`, `consume`, and `scheduled` to prepare the schema before dispatch. Scheduled callbacks can inject `schedule::ScheduledAt`.
-
-Enable `entrypoint-build` on your Worker build dependency to generate the module Wrangler loads.
-Declare the class exports in `build.rs` and set `main` to the generated file in Wrangler:
-
-```rust
-laravel_workers::entrypoint_build::Entrypoint::new("./build/worker/shim.mjs")
-    .durable_object("WorkspaceInbox")
-    .broadcast_receiver("LiveChannel", Some("room.presence"))
-    .workflow("Followup", "incidents.followup", Some("id"))
-    .write(".entry.mjs")?;
-```
-
-Declare only the classes you use. Enable `broadcasting` or `workflows` on the build
-dependency for their respective exports. Keep the matching class names, bindings, and
-migrations in your Wrangler configuration. Ignore the generated file in the application repo.
-
-The broadcast transport supports private and presence channels with an application-supplied prefix.
-Use a Laravel GET route to authorize subscriptions and pass the request, binding name, and
-authorized channel suffix to `broadcast::subscribe`. It validates same-origin upgrades and
-forwards the WebSocket response from the receiver.
-
-For applications with a custom Worker entry point, enable
-`broadcasting` on the runtime and build dependencies and call
-`broadcast_build::write_receiver(".broadcast.mjs")` from the Worker build script. Export the
-receiver as the class named in the Wrangler Durable Object binding:
-
-```js
-import { broadcastReceiver } from './.broadcast.mjs';
-
-export const LiveChannel = broadcastReceiver({ presenceEvent: 'room.presence' });
-```
-
-Keep the receiver's `POST /broadcast` endpoint internal to the namespace. The receiver
-uses WebSocket hibernation and delivers Laravel envelopes to connected clients. The optional
-`presenceEvent` emits the number of open connections on join and leave. To use Laravel's socket
-exclusion, provide a `socketId(request)` option that resolves to the trusted socket ID assigned to
-that connection by your application.
-
-Use `Run::step_with` with a repeatable Rust closure and a constant retry delay for Cloudflare
-Workflows. Pass `WorkersSteps::new` a function receiving `(name, config, work)` that calls
-`step.do(name, config, ({ attempt }) => work(attempt))`. Supply `WorkersSteps::with_wait` to map
-`Run::wait_for` to `step.waitForEvent`. Cloudflare owns run creation, history, retries, and signal
-delivery. For a custom Worker entry point, enable `workflows` on the runtime and build
-dependencies and call `workflow_build::write_entrypoint(".workflow.mjs")` from the build script.
-
-Register each workflow in a plain Laravel route file:
-
-```rust
-routing.routes(|route| {
-    laravel_workers::workflow::register::<Followup>(route);
-    laravel_workers::workflow::register::<SendIncidentDigest>(route);
-});
-```
-
-Export a Cloudflare entry point for each Wrangler Workflow binding. Pass the
-name from the corresponding Laravel `#[workflow(name = "...")]` declaration:
-
-```js
-export const Followup = workflowEntrypoint(Worker, { workflow: 'incidents.followup' });
-export const SendIncidentDigest = workflowEntrypoint(Worker, { workflow: 'incidents.digest' });
-```
-
-The generated entry point calls the registered Laravel route internally with
-Cloudflare's step and wait callbacks. Normal HTTP requests to these routes
-receive a 404. Use `workflow::ensure_started` and `workflow::signal` to start a
-run or deliver an event. Supply a Laravel run ID when starting a Workflow. If
-the event lacks an instance ID, pass a `runId` function to read it from the
-payload. The [two-workflow example](examples/two-workflows/) includes both
-registrations and a local test.
-
-
-## Durable Objects with HTTP and RPC
+### Durable Objects with HTTP and RPC
 
 Enable `do-database` and declare each class with `laravel_workers::durable_object!`.
 The macro creates its HTTP handler, the native RPC exports, and a typed Rust client.
@@ -221,19 +242,18 @@ let changed = inbox.mark_read(message_id).await?;
 ```
 
 Declare the binding and SQLite class in Wrangler. Export the class from the Worker entry
-point using the generated class helper, which installs the Cloudflare prototype for
-worker-build's Wasm export:
+point using the generated class helper. It installs the Cloudflare prototype for
+worker-build's Wasm export.
 
 ```js
-import { WorkspaceInbox as RustWorkspaceInbox } from './build/worker/shim.mjs';
+import Worker, { WorkspaceInbox as RustWorkspaceInbox } from './build/worker/shim.mjs';
 
+export default Worker;
 export const WorkspaceInbox = RustWorkspaceInbox.exposeClass(RustWorkspaceInbox);
 ```
 
-The [two-class example](examples/two-durable-objects/) exercises native RPC and Laravel HTTP
-on both classes without a D1 binding. From that directory, run `worker-build --release`
-with worker-build 0.9.0, then `wrangler dev --local --port 8795`. In another terminal run
-`node test.mjs`.
+The [two-class example](examples/two-durable-objects/) exercises native RPC
+and Laravel HTTP on both classes without a D1 binding.
 
 When Laravel handles the public routing, mount the object routes in a plain
 route file with forwarding middleware. Extract the Laravel route parameter,
@@ -241,51 +261,7 @@ and call the generated `Class::forward(name, request)`.
 Register the same route definitions as web routes inside the object so its
 Laravel app applies the session and CSRF middleware.
 
-The lower-level `DurableLaravel` API also supports custom Durable Object handler implementations.
-
-Pass the same migration catalog to the Worker application and `DurableLaravel`. Tag an object migration
-with `#[laravel::db::migration(connection = "timeline")]`, using the Laravel connection name you pass
-to `DurableLaravel::new`. The unmarked migrations run on the primary database. Each object runs the
-migrations for its named connection and records them in its own SQLite ledger. Use `MigrationPlan`
-for D1 and Durable Object SQLite migrations. Use `execute_sqlite_batch` to submit prepared
-Laravel statements as one atomic operation on D1 or Durable Object SQLite.
-
-For D1 sessions, use `WorkerBindings::database_sessions` with your Laravel D1 connection name. Use Laravel's migration runner to install the `sessions` schema.
-On the current framework revision, create the schema in a `MigrationPlan` since the
-`session::table!()` helper uses an interactive transaction. [Laravel's session schema](https://github.com/bosunski/rust-framework/blob/e12840b74800230889f7c7923524c6403b199b15/docs/session.md#the-database-session-table)
-
-Laravel rejects `begin()` and `transaction()` on D1 and Durable Object SQLite connections registered by this adapter.
-Use `execute_sqlite_batch` when you can prepare all statements up front. If a write depends on
-the current database state, express the condition in SQL and check what changed. A conditional
-`UPDATE` that matches zero rows succeeds, so it leaves other statements in the batch eligible
-to commit. Use a database with interactive transactions when Rust must decide the next statement
-while the transaction is open. [D1 batch semantics](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch).
-
-The R2 driver uses multipart writes above 5 MiB. Add a temporary-download signer using
-`with_download_urls` when the application serves the file through a Laravel signed route.
-
-The `telemetry` feature exports Laravel spans over HTTP/JSON using an invocation-scoped subscriber. Application log events use the Worker runtime’s logging separately. Requests keep their spans through response completion. Configure
-the same exporter for queue invocations to continue traces from Laravel's job payloads.
-
-## Source layout
-
-- [`src/build/`](src/build/) contains the Worker entry-point generator, its JavaScript templates,
-  and Vite asset generation. Cargo runs this code on the build host.
-- [`src/runtime/`](src/runtime/) contains the code compiled to Wasm. Laravel drivers and
-  transports live in [`drivers/`](src/runtime/drivers/). `bindings.rs` maps named Cloudflare
-  resources to Laravel services.
-  Incoming HTTP dispatch lives in `http/`, database connections and migrations in `database/`,
-  event delivery and subscriptions in `events/`, and Inertia and Vite integration in `views/`.
-
-## Verify the crate
-
-```sh
-rustup target add wasm32-unknown-unknown
-cargo clippy --locked --target wasm32-unknown-unknown --all-features -- -D warnings
-cargo build --locked --target wasm32-unknown-unknown --no-default-features --features do-database
-```
-
-### Serve Laravel inside a Durable Object
+#### Write a custom Durable Object handler
 
 Enable `do-database` and construct a `DurableLaravel` once per SQLite-backed object.
 Give it the connection name used by your models and that object's migrations.
@@ -306,3 +282,150 @@ let laravel = DurableLaravel::new(state, "timeline", migrations!("timeline-migra
 The adapter opens the object's `do://` connection, boots Laravel, and checks its migration ledger
 on first use of each active object. Both entry points wait for pending migrations before running
 app code. Add forward migrations normally and keep existing migration filenames.
+
+### R2 storage
+
+Use `WorkerBindings::r2_disk` to register a named Laravel filesystem disk.
+The R2 driver uses multipart writes above 5 MiB. Add a temporary-download signer using
+`with_download_urls` when the application serves the file through a Laravel signed route.
+
+### Email
+
+Enable `email`, register `email::WorkersMail` as a Laravel mail transport,
+and supply a Cloudflare Email Sending binding. Each mailable must have one
+To recipient and cannot use Cc, Bcc, or provider tags.
+
+### Queues and Cron
+
+With `queues` enabled, register the Laravel queue connection with
+`WorkerBindings::queue` and call `queue::consume` with the booted application
+in the Worker queue event.
+
+Use `scheduled_event!` to export a Cron callback and
+`schedule::scheduled(application, event)` to run Laravel's due tasks.
+Scheduled callbacks can inject `schedule::ScheduledAt`. The D1 integration also
+provides `D1Migrations::fetch`, `consume`, and `scheduled` to prepare the schema
+before dispatch.
+
+### Generate JavaScript class exports
+
+Enable `entrypoint-build` on your Worker build dependency to generate the module Wrangler loads.
+Declare the class exports in `build.rs`.
+
+```rust
+laravel_workers::entrypoint_build::Entrypoint::new("./build/worker/shim.mjs")
+    .durable_object("WorkspaceInbox")
+    .broadcast_receiver("LiveChannel", Some("room.presence"))
+    .workflow("Followup", "incidents.followup", Some("id"))
+    .write(".entry.mjs")?;
+```
+
+Set `"main": ".entry.mjs"` in the Wrangler config beside the generated file.
+Declare only the classes you use. Enable `broadcasting` or `workflows` on the build
+dependency for their respective exports. Keep the matching class names, bindings, and
+migrations in your Wrangler configuration. Ignore the generated file in the application repo.
+
+### Broadcasting
+
+Enable `broadcasting` and register a named Laravel broadcast connection with
+`WorkerBindings::broadcast`.
+
+The broadcast transport supports private and presence channels with an application-supplied prefix.
+Use a Laravel GET route to authorize subscriptions and pass the request, binding name, and
+authorized channel suffix to `broadcast::subscribe`. It validates same-origin upgrades and
+forwards the WebSocket response from the receiver.
+
+For applications with a custom Worker entry point, enable
+`broadcasting` on the runtime and build dependencies and call
+`broadcast_build::write_receiver(".broadcast.mjs")` from the Worker build script. Export the
+receiver as the class named in the Wrangler Durable Object binding.
+
+```js
+import { broadcastReceiver } from './.broadcast.mjs';
+
+export const LiveChannel = broadcastReceiver({ presenceEvent: 'room.presence' });
+```
+
+Keep the receiver's `POST /broadcast` endpoint internal to the namespace. The receiver
+uses WebSocket hibernation and delivers Laravel envelopes to connected clients. The optional
+`presenceEvent` emits the number of open connections on join and leave. To use Laravel's socket
+exclusion, provide a `socketId(request)` option that resolves to the trusted socket ID assigned to
+that connection by your application.
+
+### Workflows
+
+Enable `workflows` and register each `#[workflow]` handler in a plain Laravel
+route file.
+
+```rust
+routing.routes(|route| {
+    laravel_workers::workflow::register::<Followup>(route);
+    laravel_workers::workflow::register::<SendIncidentDigest>(route);
+});
+```
+
+Export a Cloudflare entry point for each Wrangler Workflow binding. For a
+custom Worker entry point, enable `workflows` on the runtime and build
+dependencies and call `workflow_build::write_entrypoint(".workflow.mjs")` from
+the build script. Import the generated helper and pass the name from each
+Laravel `#[workflow(name = "...")]` declaration.
+
+```js
+import Worker from './build/worker/shim.mjs';
+import { workflowEntrypoint } from './.workflow.mjs';
+
+export default Worker;
+export const Followup = workflowEntrypoint(Worker, { workflow: 'incidents.followup' });
+export const SendIncidentDigest = workflowEntrypoint(Worker, { workflow: 'incidents.digest' });
+```
+
+The generated entry point calls the registered Laravel route internally with
+Cloudflare's step and wait callbacks. Normal HTTP requests to these routes
+receive a 404. Use `workflow::ensure_started` and `workflow::signal` to start a
+run or deliver an event. Supply a Laravel run ID when starting a Workflow. If
+the event lacks an instance ID, pass a `runId` function to read it from the
+payload. The [two-workflow example](examples/two-workflows/) includes both
+registrations and a local test.
+
+For custom step handling, invoke the Laravel handler with
+`laravel::workflow::execute` and `workflow::WorkersSteps`. Use `Run::step_with`
+with a repeatable Rust closure and a constant retry delay. Pass
+`WorkersSteps::new` a function receiving `(name, config, work)` that calls
+`step.do(name, config, ({ attempt }) => work(attempt))`. Use
+`WorkersSteps::with_wait` to map `Run::wait_for` to `step.waitForEvent`.
+Cloudflare owns run creation, history, retries, and signal delivery.
+
+### Telemetry
+
+Use `telemetry::WorkersTelemetry` to export Laravel spans over HTTP/JSON to an
+OTLP collector. The subscriber is scoped to the invocation, and request spans
+stay open through response completion. Configure the same exporter for queue
+invocations to continue traces from Laravel's job payloads. Application log
+events go to the Worker runtime's logs.
+
+## Contributing
+
+Report Workers compatibility issues in the [adapter issue tracker](https://github.com/bosunski/laravel-workers-adapter/issues).
+For issues that also affect upstream Laravel, use the [upstream issue tracker](https://github.com/laravel/rust-framework/issues).
+See [Releasing](RELEASING.md) for framework upgrades and [rollback](RELEASING.md#roll-back).
+
+### Source layout
+
+- [`src/build/`](src/build/) contains the Worker entry point generator, its JavaScript templates,
+  and Vite asset generation. Cargo runs this code on the build host.
+- [`src/runtime/`](src/runtime/) contains the code compiled to Wasm. Laravel drivers and
+  transports live in [`drivers/`](src/runtime/drivers/). `bindings.rs` maps named Cloudflare
+  resources to Laravel services.
+  Incoming HTTP dispatch lives in `http/`, database connections and migrations in `database/`,
+  event delivery and subscriptions in `events/`, and Inertia and Vite integration in `views/`.
+
+### Verify the crate
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo clippy --locked --target wasm32-unknown-unknown --all-features -- -D warnings
+cargo build --locked --target wasm32-unknown-unknown --no-default-features --features do-database
+```
+
+Run the full local Workers verification with `scripts/check-release.sh`.
+Use the [release check prerequisites](RELEASING.md#verify-the-candidate).
