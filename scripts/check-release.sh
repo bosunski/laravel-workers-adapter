@@ -45,5 +45,5 @@ run_worker_test() (
 )
 
 run_worker_test tests/fixtures/worker-d1 8793
-run_worker_test examples/two-durable-objects 8794
-run_worker_test examples/two-workflows 8795
+run_worker_test tests/fixtures/worker-durable-objects 8794
+run_worker_test tests/fixtures/worker-workflows 8795
