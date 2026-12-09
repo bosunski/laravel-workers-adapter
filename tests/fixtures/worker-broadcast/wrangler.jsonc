@@ -1,0 +1,8 @@
+{
+  "name": "worker-broadcast",
+  "main": "build/worker/shim.mjs",
+  "compatibility_date": "2026-12-04",
+  "vars": { "APP_KEY": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "BROADCAST_PRESENCE_EVENT": "room.presence" },
+  "durable_objects": { "bindings": [{ "name": "LIVE", "class_name": "LaravelBroadcastChannel" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LaravelBroadcastChannel"] }]
+}

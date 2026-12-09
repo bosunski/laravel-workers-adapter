@@ -69,12 +69,25 @@ async fn setup(
     if root.join("public").is_dir() {
         config["assets"] = json!({ "directory": "../public" });
     }
+    let broadcasting = adapter_features
+        .iter()
+        .any(|feature| feature == "broadcasting");
+    let connection = if broadcasting {
+        config["durable_objects"] =
+            json!({ "bindings": [{ "name": "LIVE", "class_name": "LaravelBroadcastChannel" }] });
+        config["migrations"] =
+            json!([{ "tag": "v1", "new_sqlite_classes": ["LaravelBroadcastChannel"] }]);
+        "\n        .broadcast(\"workers\", \"LIVE\", \"rooms.\")?\n        "
+    } else {
+        ""
+    };
+    let entry_source = include_str!("entry.rs.txt").replace("{{broadcast}}", connection);
     let config = format!("{}\n", serde_json::to_string_pretty(&config)?);
     let manifest = project.worker_manifest(&adapter_features)?;
     let files = [
         ("workers/Cargo.toml", manifest.as_str()),
         ("workers/wrangler.jsonc", config.as_str()),
-        ("workers/entry.rs", include_str!("entry.rs.txt")),
+        ("workers/entry.rs", entry_source.as_str()),
         (
             "workers/.gitignore",
             "/.dev.vars\n/.tools/\n/.wrangler/\n/build/\n/target/\n",

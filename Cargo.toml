@@ -26,7 +26,7 @@ do-database = ["dep:serde", "dep:serde-wasm-bindgen", "dep:wasm-bindgen", "larav
 r2-storage = []
 email = []
 queues = ["worker/queue"]
-broadcasting = ["dep:serde", "dep:serde_json"]
+broadcasting = ["dep:serde", "dep:serde_json", "dep:wasm-bindgen"]
 telemetry = ["dep:http-body", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-proto", "dep:tracing", "dep:tracing-opentelemetry", "dep:tracing-subscriber", "dep:serde_json", "laravel-rust/opentelemetry"]
 workflows = ["dep:serde", "dep:serde_json", "dep:serde-wasm-bindgen", "dep:wasm-bindgen"]
 

@@ -641,9 +641,21 @@ laravel::broadcast::event(ReportReady { report_id })
 
 #### Register a connection and authorize subscriptions
 
-Enable `broadcasting` and bind a receiver Durable Object as `LIVE` in
-Wrangler. Register a Laravel connection named `workers` in the Worker entry
-point. The prefix identifies the channels the connection serves.
+For a new Worker setup, enable broadcasting when you scaffold it.
+
+```sh
+laravel workers:setup --name my-app --adapter-features broadcasting
+```
+
+Setup binds the Rust Durable Object `LaravelBroadcastChannel` as `LIVE`, adds
+its SQLite class migration, and registers the `workers` broadcast connection
+for channels prefixed with `rooms.`. The standard worker-build entry point
+exports the receiver. Broadcasting needs no application JavaScript.
+
+If you already maintain your Worker files, setup preserves them. Enable the
+`broadcasting` feature on the Worker’s adapter dependency, bind `LIVE` to
+`LaravelBroadcastChannel` in Wrangler, and add the class to a new
+`new_sqlite_classes` migration. Register the connection in your Worker entry.
 
 ```rust
 let app = laravel_workers::WorkerBindings::new(app, &env)
@@ -651,32 +663,25 @@ let app = laravel_workers::WorkerBindings::new(app, &env)
     .finish();
 ```
 
-In a Laravel GET handler, check membership in the private or presence
-channel before forwarding the authorized suffix.
+In your Laravel GET route, authorize membership before forwarding the upgrade.
+For `private-rooms.red`, the authorized suffix is `red`.
 
 ```rust
 laravel_workers::broadcast::subscribe(request, "LIVE", &authorized_suffix).await
 ```
 
-`subscribe` checks the WebSocket upgrade and origin. Your route decides
-which channel the user may join.
+To support sender exclusion, use `subscribe_with_socket_id(request, "LIVE",
+&authorized_suffix, &socket_id)` with a trusted, app-assigned Laravel socket
+ID such as `123.456`. The receiver retains that ID when idle connections
+hibernate. Both subscription helpers check the upgrade and same-origin header.
 
-#### Export the receiver
+Set the optional Wrangler variable `BROADCAST_PRESENCE_EVENT` to an event
+name such as `room.presence` to send open connection counts on join and
+leave. Keep the receiver’s `POST /broadcast` endpoint internal to the namespace.
 
-For a custom entry point, enable `broadcasting` on the build dependency and
-call `broadcast_build::write_receiver(".broadcast.mjs")` in `workers/build.rs`.
-Export the receiver under its Wrangler class name.
-
-```js
-import { broadcastReceiver } from './.broadcast.mjs';
-
-export const LiveChannel = broadcastReceiver({ presenceEvent: 'room.presence' });
-```
-
-Keep `POST /broadcast` internal to the namespace. The receiver hibernates
-idle WebSockets. `presenceEvent` reports open connection counts on join
-and leave. For socket exclusion, supply `socketId(request)` to return the
-trusted ID your app assigned to that connection.
+Custom JavaScript entry points can also use the existing
+`broadcast_build::write_receiver` helper to generate a receiver with
+application-defined `presenceEvent` and `socketId(request)` options.
 
 ### Workflows
 

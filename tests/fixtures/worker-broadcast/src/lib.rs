@@ -1,0 +1,43 @@
+use laravel::http::{Request, Response};
+use worker::{Context, Env, HttpRequest, event};
+
+async fn subscribe(request: Request) -> laravel::Result<Response> {
+    let identity = match request.header("authorization") {
+        Some("Bearer alice-test-token") => "1.1",
+        Some("Bearer bob-test-token") => "2.2",
+        _ => return Err(laravel::abort(403)),
+    };
+    laravel_workers::broadcast::subscribe_with_socket_id(request, "LIVE", "red", identity).await
+}
+
+async fn publish(request: Request) -> laravel::Result<&'static str> {
+    let event = laravel::broadcast::private("rooms.red")
+        .send_now(
+            "report.ready",
+            std::collections::BTreeMap::from([("id", 42)]),
+        )
+        .via("workers");
+    if request.uri().path().ends_with("/others") {
+        event.except_socket("1.1").await?;
+    } else {
+        event.await?;
+    }
+    Ok("published")
+}
+
+#[event(fetch)]
+async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<worker::Response> {
+    let origin = laravel_workers::starter::request_origin(&request)?;
+    let app = laravel::Application::configure().with_routing(|routes, _| {
+        routes.routes(|router| {
+            router.get("/join", subscribe);
+            router.post("/emit/others", publish);
+            router.post("/emit/all", publish);
+        });
+    });
+    let app = laravel_workers::starter::configure(app, &env, &origin)?;
+    let app = laravel_workers::WorkerBindings::new(app, &env)
+        .broadcast("workers", "LIVE", "rooms.")?
+        .finish();
+    laravel_workers::fetch(app, request, env).await?.try_into()
+}
