@@ -35,24 +35,19 @@ middleware. If `configure()` lives in `src/app.rs`, export it from `src/lib.rs`.
 pub use app::configure;
 ```
 
-In `configure()`, register the adapter's CLI commands on the existing builder.
-The guard keeps the console provider out of the Wasm build.
+Register the console provider in the native executable. In the official starter,
+replace `app::configure().run()` in `src/main.rs` with:
 
 ```rust
-let application = Application::configure();
-
-#[cfg(not(target_arch = "wasm32"))]
-let application = application.with_providers(|providers| {
-    providers.add(laravel_workers::WorkersCommands);
-});
+app::configure()
+    .with_providers(|providers| {
+        providers.add(laravel_workers::WorkersCommands);
+    })
+    .run()
 ```
 
-If you already have a provider closure shared by both targets, add this inside it.
-
-```rust
-#[cfg(not(target_arch = "wasm32"))]
-providers.add(laravel_workers::WorkersCommands);
-```
+The generated Worker entry registers the runtime provider with Cloudflare’s
+per-request environment. Your shared `configure()` can serve both targets.
 
 ### Generate the Worker files
 
@@ -127,10 +122,14 @@ workers/
 └── build/              # worker-build output, including worker/shim.mjs
 ```
 
-For the Inertia starter layout, setup also wires the Vite asset tags and
-embedded views when it finds `resources/js/app.tsx` or `app.ts`. Configure
-the application's [Vite plugin and Inertia middleware](#inertia-server-rendering)
-and build its browser and SSR bundles before the Worker.
+On a fresh official React Inertia starter, setup installs the matching Vite
+plugin, adds the Wasm hooks to the Inertia middleware, and configures Wrangler
+to build both frontend bundles before compiling Rust. Setup also binds local
+D1 as `DB`, selects Laravel’s `d1` connection in the Worker, and links
+`workers/database` to the app’s migration and schema directories. The native
+app keeps its existing database configuration. Supply your Cloudflare database
+ID before deploying and use [D1-compatible migrations](#write-the-migration-and-query-in-laravel)
+to create application tables. Setup does not migrate PostgreSQL data or tables.
 
 To enable R2 as part of setup, run this in place of the setup command above.
 
@@ -216,7 +215,8 @@ Inertia falls back to client rendering if SSR fails. [Laravel Inertia guide](htt
 
 #### Build the browser and SSR bundles
 
-For the Laravel Inertia starter with Vite 8, install the adapter's Vite
+Setup handles these steps for the official React starter. For a manually
+configured Vite 8 app, install the adapter's Vite
 package at the revision from your app's `Cargo.lock`. Replace
 `<adapter-revision>` with that commit.
 

@@ -65,3 +65,19 @@ pub async fn fetch(
     let app = configure(app, &env, &request_origin(&request)?)?;
     crate::fetch(app, request, env).await
 }
+
+/// Serve the scaffolded app with the standard Worker environment and bindings.
+pub async fn serve(
+    app: ApplicationBuilder,
+    request: HttpRequest,
+    env: Env,
+) -> worker::Result<worker::Response> {
+    let app = configure(app, &env, &request_origin(&request)?)?;
+    let bindings = crate::WorkerBindings::new(app, &env);
+    #[cfg(feature = "d1-database")]
+    let bindings = bindings.d1("d1", "DB")?;
+
+    crate::fetch(bindings.finish(), request, env)
+        .await?
+        .try_into()
+}

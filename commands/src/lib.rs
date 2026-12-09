@@ -1,3 +1,5 @@
+mod starter;
+
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -68,6 +70,22 @@ async fn setup(
     });
     if root.join("public").is_dir() {
         config["assets"] = json!({ "directory": "../public" });
+    }
+    let official = starter::detected(root);
+    let mut adapter_features = adapter_features;
+    if official {
+        for feature in ["vite", "inertia-ssr", "d1-database"] {
+            if !adapter_features.iter().any(|value| value == feature) {
+                adapter_features.push(feature.into());
+            }
+        }
+        config["build"]["command"] = json!(
+            "npm --prefix .. run build && npm --prefix .. run build -- --ssr --mode workers-ssr && worker-build --release"
+        );
+    }
+    if adapter_features.iter().any(|value| value == "d1-database") {
+        config["d1_databases"] =
+            json!([{ "binding": "DB", "database_name": format!("{name}-db") }]);
     }
     let broadcasting = adapter_features
         .iter()
@@ -170,6 +188,10 @@ async fn setup(
     let source = fs::read_to_string(&lib)?;
     if !dry_run {
         fs::create_dir_all(root.join("workers"))?;
+    }
+    if official {
+        starter::configure(root, &project.adapter_rev, dry_run, console)?;
+        starter::link_database(root, dry_run, console)?;
     }
     for (relative, contents) in files {
         let path = root.join(relative);
