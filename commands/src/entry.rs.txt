@@ -3,8 +3,8 @@ use worker::{Context, Env, HttpRequest, Response, event};
 #[event(fetch)]
 async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<Response> {
     let origin = laravel_workers::starter::request_origin(&request)?;
-    let app = {{app}};{{routes}}
+    let app = {{app}};
     let app = laravel_workers::starter::configure_with_env(app, &env, &origin, &[])?;
-    let app = laravel_workers::WorkerBindings::new(app, &env){{broadcast}}.finish();
+    let app = laravel_workers::WorkerBindings::new(app, &env).finish();
     laravel_workers::fetch(app, request, env).await?.try_into()
 }

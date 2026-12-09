@@ -69,7 +69,6 @@ async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<wor
     let origin = laravel_workers::starter::request_origin(&request)?;
     let app = laravel::Application::configure().with_routing(|routes, _| {
         routes.routes(|router| {
-            laravel_workers::workflow::register_discovered(router);
             router.post("/followup", start_followup);
             router.get("/join", subscribe);
             router.post("/emit/others", publish);
@@ -77,8 +76,6 @@ async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<wor
         });
     });
     let app = laravel_workers::starter::configure(app, &env, &origin)?;
-    let app = laravel_workers::WorkerBindings::new(app, &env)
-        .broadcast("workers", "LIVE", "rooms.")?
-        .finish();
+    let app = laravel_workers::WorkerBindings::new(app, &env).finish();
     laravel_workers::fetch(app, request, env).await?.try_into()
 }

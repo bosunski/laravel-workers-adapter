@@ -667,18 +667,19 @@ laravel workers:setup --name my-app --adapter-features broadcasting
 ```
 
 Setup binds the Rust Durable Object `LaravelBroadcastChannel` as `LIVE`, adds
-its SQLite class migration, and registers the `workers` broadcast connection
-for channels prefixed with `rooms.`. The standard worker-build entry point
+its SQLite class migration, and installs the Workers service provider. The
+provider maps `workers` to `LIVE` for channels prefixed with `rooms.`. The standard worker-build entry point
 exports the receiver. Broadcasting needs no application JavaScript.
 
 If you already maintain your Worker files, setup preserves them. Enable the
 `broadcasting` feature on the Worker’s adapter dependency, bind `LIVE` to
 `LaravelBroadcastChannel` in Wrangler, and add the class to a new
-`new_sqlite_classes` migration. Register the connection in your Worker entry.
+`new_sqlite_classes` migration. For a different binding or channel prefix, override the mapping in
+your Worker entry.
 
 ```rust
 let app = laravel_workers::WorkerBindings::new(app, &env)
-    .broadcast("workers", "LIVE", "rooms.")?
+    .broadcast("workers", "CHAT", "teams.")?
     .finish();
 ```
 

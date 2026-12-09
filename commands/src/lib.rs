@@ -72,21 +72,17 @@ async fn setup(
     let broadcasting = adapter_features
         .iter()
         .any(|feature| feature == "broadcasting");
-    let connection = if broadcasting {
+    if broadcasting {
         config["durable_objects"] =
             json!({ "bindings": [{ "name": "LIVE", "class_name": "LaravelBroadcastChannel" }] });
         config["migrations"] =
             json!([{ "tag": "v1", "new_sqlite_classes": ["LaravelBroadcastChannel"] }]);
-        "\n        .broadcast(\"workers\", \"LIVE\", \"rooms.\")?\n        "
-    } else {
-        ""
-    };
+    }
     let features = adapter_features;
     let workflows = features.iter().any(|feature| feature == "workflows");
     let mut build_features = Vec::new();
     let mut build_steps = String::new();
     let mut ignore = String::from("/.dev.vars\n/.tools/\n/.wrangler/\n/build/\n/target/\n");
-    let mut routes = "";
     if workflows {
         let workflow_name = format!("{name}-workflows");
         if workflow_name.len() > 64 {
@@ -98,7 +94,6 @@ async fn setup(
         config["main"] = json!(".entry.mjs");
         build_features.extend(["entrypoint-build", "workflows"]);
         build_steps.push_str("    laravel_workers::entrypoint_build::Entrypoint::new(\"./build/worker/shim.mjs\")\n        .registered_workflows()\n        .write(\".entry.mjs\")?;\n");
-        routes = "\n    let app = app.with_routing(|routing, _| {\n        routing.routes(laravel_workers::workflow::register_discovered);\n    });";
         ignore.push_str("/.entry.mjs\n");
     }
 
@@ -118,10 +113,7 @@ async fn setup(
         build_steps.push_str(&format!("    laravel_workers::vite_build::generate(\"../public\", {entry:?}, \"resources/js/pages/\")?;\n"));
         app = "laravel_workers::vite_views!(crate::configure(), \"../resources/views\")";
     }
-    let entry_source = include_str!("entry.rs.txt")
-        .replace("{{app}}", app)
-        .replace("{{routes}}", routes)
-        .replace("{{broadcast}}", connection);
+    let entry_source = include_str!("entry.rs.txt").replace("{{app}}", app);
     let build_script = format!(
         "fn main() -> Result<(), Box<dyn std::error::Error>> {{\n{build_steps}    Ok(())\n}}\n"
     );
