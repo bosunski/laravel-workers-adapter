@@ -2,8 +2,7 @@
 
 > [!WARNING]
 > This is an experimental, independent integration for Laravel Rust. It
-> supports Laravel Rust `0.3.0` and uses the maintained `workers-v0.3.0.2`
-> framework fork for Wasm builds.
+> supports Laravel Rust `0.3.0` and uses the pinned Workers framework fork for Wasm builds.
 
 `laravel-workers` runs an existing Laravel Rust app on Cloudflare Workers.
 Incoming requests go through your app's Laravel router.
@@ -104,19 +103,16 @@ is 64 MiB uncompressed on Free and Paid.
 
 #### Add an integration
 
-For a Laravel Inertia app with live broadcasts and Workflows, pass each
-workflow’s crate-relative Rust type to setup. For example, given a workflow
-at `crate::workflows::Followup`, run this on first setup:
+Enable the integrations together on first setup:
 
 ```sh
-laravel workers:setup --name my-app --adapter-features broadcasting,inertia-ssr,vite \
-  --workflow crate::workflows::Followup
+laravel workers:setup --name my-app --adapter-features broadcasting,inertia-ssr,vite,workflows
 ```
 
-Setup registers the handler and creates a Wrangler binding called `Followup`
-for the `my-app-followup` workflow. Repeat `--workflow` for additional types.
-The Rust types must be visible to the Worker entry module. After the frontend
-and Worker builds, the relevant files are:
+Setup binds `LaravelWorkflow` as `LARAVEL_WORKFLOWS`. The built Worker
+dispatches each run by its Laravel workflow name. Adding a `#[workflow]` to
+the app takes effect on the next Worker build. After the frontend and Worker
+builds, the relevant files are:
 
 ```text
 workers/
@@ -333,7 +329,7 @@ framework types. Use the exact revision in your generated Worker manifest.
 
 ```toml
 [patch.crates-io]
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "4fda2a024ec7f4879f8297ffda93fb49168e3f8a" }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "44b99c4736b57eb1e5ed9b9df07f5ed701d1313f" }
 ```
 
 Declare the catalog in `src/app.rs` and register it once in the shared builder.
@@ -373,7 +369,7 @@ Use the same catalog for the app and object. Each object has its own ledger.
 
 #### Database sessions
 
-Add the [Laravel sessions table](https://github.com/bosunski/rust-framework/blob/4fda2a024ec7f4879f8297ffda93fb49168e3f8a/docs/session.md#the-database-session-table)
+Add the [Laravel sessions table](https://github.com/bosunski/rust-framework/blob/44b99c4736b57eb1e5ed9b9df07f5ed701d1313f/docs/session.md#the-database-session-table)
 to the catalog using `MigrationPlan`. The built-in `session::table!()`
 opens an interactive transaction, which D1 does not support.
 
@@ -641,8 +637,7 @@ generate the exports for the classes you use.
 ```rust
 laravel_workers::entrypoint_build::Entrypoint::new("./build/worker/shim.mjs")
     .durable_object("WorkspaceInbox")
-    .rust_broadcast_receiver()
-    .workflow("Followup", "incidents.followup", Some("id"))
+    .registered_workflows()
     .write(".entry.mjs")?;
 ```
 
@@ -711,24 +706,35 @@ application-defined `presenceEvent` and `socketId(request)` options.
 
 Write the handler with Laravel's `#[workflow]` and `Run::step_with`.
 Cloudflare owns run creation and signals, so use the adapter's
-[`ensure_started` and `signal` helpers](#start-and-signal-a-run) for those
+[start and signal helpers](#start-and-signal-a-run) for those
 operations. Laravel's queue-backed workflow start API does not start a
 Cloudflare run.
 
-#### Register and bind a workflow
+#### Start and signal a run
 
-Fresh setup with `--workflow` registers the handler and generates its class export and binding together. For a manually configured Worker, enable `workflows` and register the Laravel handler in a plain route file.
+The `workflows` setup feature exposes workflows registered by `#[workflow]`
+in the compiled app, including private handler types. Use the same UUID
+for a run and its signals. Generate a distinct UUID for each logical run
+across all workflow types on the shared binding. A retry with the same ID
+reuses that instance.
+
+```rust
+use laravel_workers::workflow::{ensure_registered, signal};
+
+ensure_registered::<Followup>(&env, run_id, input).await?;
+signal(&env, "LARAVEL_WORKFLOWS", run_id, "acknowledged", payload).await?;
+```
+
+#### Use a dedicated Cloudflare Workflow
+
+For an independently named Cloudflare resource, register the Laravel handler
+in a plain route file and export its class under a dedicated binding.
 
 ```rust
 routing.routes(|route| {
     laravel_workers::workflow::register::<Followup>(route);
 });
 ```
-
-Use the handler's Laravel `#[workflow(name = "incidents.followup")]` name
-for the JavaScript export. The export calls Laravel internally with
-Cloudflare's durable step and wait callbacks. A direct HTTP request to the
-registered route returns 404.
 
 For a custom entry point, enable `workflows` on the build dependency and
 call `workflow_build::write_entrypoint(".workflow.mjs")` from
@@ -750,21 +756,8 @@ Point the Wrangler binding to the exported class.
 ]
 ```
 
-#### Start and signal a run
-
-Use the same run ID to start a workflow and deliver events to it.
-`ensure_started` accepts an existing instance with that ID, so a retried
-Laravel job can reuse the same run.
-
-```rust
-use laravel_workers::workflow::{ensure_started, signal};
-
-// When dispatching the workflow.
-ensure_started(&env, "FOLLOWUP", run_id, input).await?;
-
-// When handling the acknowledgement.
-signal(&env, "FOLLOWUP", run_id, "acknowledged", payload).await?;
-```
+Start a run on this binding with `ensure_started(&env, "FOLLOWUP", run_id, input)`
+and pass `"FOLLOWUP"` to `signal` when delivering events.
 
 If Cloudflare omits the instance ID, use the export's `runId` option to
 read it from the payload.
@@ -813,7 +806,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter", tag = "v0.2.0" }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "4fda2a024ec7f4879f8297ffda93fb49168e3f8a", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "44b99c4736b57eb1e5ed9b9df07f5ed701d1313f", default-features = false }
 worker = { version = "=0.9.0", features = ["http"] }
 ```
 

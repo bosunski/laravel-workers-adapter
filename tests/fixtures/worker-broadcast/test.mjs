@@ -83,10 +83,22 @@ test('the broadcast Worker also runs its exported Laravel workflow', { timeout: 
     const env = await worker.getEnv();
     const id = crypto.randomUUID();
 
-    const run = await env.Followup.create({ id, params: { service: 'Checkout' } });
-    const instance = await worker.introspectWorkflowInstance('Followup', id);
+    const started = await server.fetch(origin + '/followup', { method: 'POST', headers: { 'X-Run-Id': id } });
+    assert.equal(started.status, 200);
+    const run = await env.LARAVEL_WORKFLOWS.get(id);
+    const instance = await worker.introspectWorkflowInstance('LARAVEL_WORKFLOWS', id);
     await instance.waitForStatus('complete');
 
     const status = await run.status();
     assert.equal(status.output, 'Follow up with Checkout');
+});
+
+test('public requests cannot invoke the workflow registry', async () => {
+    const response = await server.fetch(origin + '/_laravel/registered-workflow', {
+        method: 'POST',
+        body: JSON.stringify({ id: crypto.randomUUID(), timestamp: Date.now(), payload: {
+            workflow: 'incidents.followup', input: { service: 'Checkout' },
+        } }),
+    });
+    assert.equal(response.status, 404);
 });

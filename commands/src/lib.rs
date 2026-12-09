@@ -5,8 +5,6 @@ use std::{
     process::Command,
 };
 
-mod workflows;
-
 use laravel::{Error, Result, console::Console, container::Registrar, foundation::ServiceProvider};
 use serde_json::json;
 use toml::{Table, Value};
@@ -44,7 +42,6 @@ async fn setup(
     #[arg(long)] name: Option<String>,
     #[arg(long)] dry_run: bool,
     #[arg(long, value_delimiter = ',')] adapter_features: Vec<String>,
-    #[arg(long, value_name = "RUST_TYPE")] workflow: Vec<String>,
     console: &mut Console,
 ) -> Result<()> {
     let root = &laravel::config().app.base_path;
@@ -84,19 +81,24 @@ async fn setup(
     } else {
         ""
     };
-    let workflows = workflows::Declarations::parse(&workflow, name, broadcasting)?;
-    let mut features = adapter_features;
+    let features = adapter_features;
+    let workflows = features.iter().any(|feature| feature == "workflows");
     let mut build_features = Vec::new();
     let mut build_steps = String::new();
     let mut ignore = String::from("/.dev.vars\n/.tools/\n/.wrangler/\n/build/\n/target/\n");
-    if !workflows.is_empty() {
-        if !features.iter().any(|feature| feature == "workflows") {
-            features.push("workflows".into());
+    let mut routes = "";
+    if workflows {
+        let workflow_name = format!("{name}-workflows");
+        if workflow_name.len() > 64 {
+            return Err(Error::msg(
+                "Choose a shorter Worker name so its Workflow name fits 64 characters.",
+            ));
         }
-        config["workflows"] = workflows.bindings();
+        config["workflows"] = json!([{ "binding": "LARAVEL_WORKFLOWS", "class_name": "LaravelWorkflow", "name": workflow_name }]);
         config["main"] = json!(".entry.mjs");
         build_features.extend(["entrypoint-build", "workflows"]);
-        build_steps.push_str(&workflows.build_step(broadcasting));
+        build_steps.push_str("    laravel_workers::entrypoint_build::Entrypoint::new(\"./build/worker/shim.mjs\")\n        .registered_workflows()\n        .write(\".entry.mjs\")?;\n");
+        routes = "\n    let app = app.with_routing(|routing, _| {\n        routing.routes(laravel_workers::workflow::register_discovered);\n    });";
         ignore.push_str("/.entry.mjs\n");
     }
 
@@ -118,7 +120,7 @@ async fn setup(
     }
     let entry_source = include_str!("entry.rs.txt")
         .replace("{{app}}", app)
-        .replace("{{routes}}", &workflows.registration())
+        .replace("{{routes}}", routes)
         .replace("{{broadcast}}", connection);
     let build_script = format!(
         "fn main() -> Result<(), Box<dyn std::error::Error>> {{\n{build_steps}    Ok(())\n}}\n"

@@ -10,7 +10,7 @@ name = "app"
 crate-type = ["cdylib"]
 
 [dependencies]
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "4fda2a024ec7f4879f8297ffda93fb49168e3f8a", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "44b99c4736b57eb1e5ed9b9df07f5ed701d1313f", default-features = false }
 laravel-workers = { path = "../../..", features = ["workflows"] }
 serde_json = "1"
 worker = { version = "=0.9.0", features = ["http"] }
