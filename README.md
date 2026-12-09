@@ -347,18 +347,14 @@ framework types. Use the exact revision in your generated Worker manifest.
 
 ```toml
 [patch.crates-io]
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "44b99c4736b57eb1e5ed9b9df07f5ed701d1313f" }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "6965fd5b2f9e7cf65d360072f463b527ec0276d9" }
 ```
 
-Declare the catalog in `src/app.rs` and register it once in the shared builder.
-Cargo resolves each path from that target’s manifest directory. Both point to
-the same migration files.
+Declare the catalog once in `src/app.rs`. The generated Worker manifest uses the
+same `database/` directory as the native app.
 
 ```rust
-#[cfg(not(target_arch = "wasm32"))]
 laravel::db::migrations!(fn catalog = "database/migrations");
-#[cfg(target_arch = "wasm32")]
-laravel::db::migrations!(fn catalog = "../database/migrations");
 
 // In configure():
 let app = laravel::Application::configure().with_migrations(catalog());
@@ -383,11 +379,16 @@ database. Both use a `MigrationPlan`.
 #[laravel::db::migration(connection = "inbox")]
 ```
 
-Use the same catalog for the app and object. Each object has its own ledger.
+Pass the same catalog to the app and each object. With a targeted catalog,
+native `migrate`, `migrate:fresh`, and `migrate:status` select the migrations for
+the requested connection. Untagged migrations belong to the default connection.
+You can also tag a framework table macro, such as `laravel::queue::tables!()`,
+to keep its transaction-based migration on PostgreSQL. Each database tracks
+its own applied migrations.
 
 #### Database sessions
 
-Add the [Laravel sessions table](https://github.com/bosunski/rust-framework/blob/44b99c4736b57eb1e5ed9b9df07f5ed701d1313f/docs/session.md#the-database-session-table)
+Add the [Laravel sessions table](https://github.com/bosunski/rust-framework/blob/6965fd5b2f9e7cf65d360072f463b527ec0276d9/docs/session.md#the-database-session-table)
 to the catalog using `MigrationPlan`. The built-in `session::table!()`
 opens an interactive transaction, which D1 does not support.
 
@@ -832,7 +833,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter", tag = "v0.2.0" }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "44b99c4736b57eb1e5ed9b9df07f5ed701d1313f", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "6965fd5b2f9e7cf65d360072f463b527ec0276d9", default-features = false }
 worker = { version = "=0.9.0", features = ["http"] }
 ```
 

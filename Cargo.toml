@@ -47,7 +47,7 @@ tracing = { version = "0.1", optional = true }
 tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"], optional = true }
 inertia = { package = "inertia-laravel-rust", version = "0.1.2", default-features = false, optional = true }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "44b99c4736b57eb1e5ed9b9df07f5ed701d1313f", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "6965fd5b2f9e7cf65d360072f463b527ec0276d9", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
 serde-wasm-bindgen = { version = "0.6", optional = true }
 serde_json = { version = "1", optional = true }

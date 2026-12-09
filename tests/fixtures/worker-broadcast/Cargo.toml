@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "44b99c4736b57eb1e5ed9b9df07f5ed701d1313f", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "6965fd5b2f9e7cf65d360072f463b527ec0276d9", default-features = false }
 laravel-workers = { path = "../../..", features = ["broadcasting", "workflows"] }
 worker = { version = "=0.9.0", features = ["http"] }
 

@@ -1625,7 +1625,7 @@ dependencies = [
 [[package]]
 name = "laravel-rust"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "anyhow",
  "axum",
@@ -1649,25 +1649,25 @@ dependencies = [
  "inertia-laravel-rust",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-cache 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-client 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-console 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-database 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-database-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-events 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-feature 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-http 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-http-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-cache 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-client 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-console 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-database 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-database-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-events 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-feature 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-http 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-http-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "laravel-rust-model-macros",
- "laravel-rust-notifications 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-queue 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-queue-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-redis 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-schedule 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-validation-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-workflow 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-notifications 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-queue 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-queue-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-redis 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-schedule 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-validation-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-workflow 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "laravel-vite-rust",
  "log",
  "minijinja",
@@ -1722,15 +1722,15 @@ dependencies = [
 [[package]]
 name = "laravel-rust-cache"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hex",
  "http",
  "jiff 1.1.0",
- "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-redis 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-redis 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "serde",
  "serde_json",
  "sha2",
@@ -1768,7 +1768,7 @@ dependencies = [
 [[package]]
 name = "laravel-rust-client"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1776,7 +1776,7 @@ dependencies = [
  "http",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "mime_guess",
  "percent-encoding",
  "reqwest",
@@ -1818,7 +1818,7 @@ dependencies = [
 [[package]]
 name = "laravel-rust-console"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "clap",
  "cliclack",
@@ -1829,8 +1829,8 @@ dependencies = [
  "http",
  "indexmap",
  "inventory",
- "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "log",
  "signal-hook",
  "thiserror",
@@ -1889,7 +1889,7 @@ dependencies = [
 [[package]]
 name = "laravel-rust-core"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1915,7 +1915,7 @@ dependencies = [
  "indexmap",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "log",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -1971,7 +1971,7 @@ dependencies = [
 [[package]]
 name = "laravel-rust-database"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1985,8 +1985,8 @@ dependencies = [
  "inertia-laravel-rust",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-database-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-database-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "percent-encoding",
  "regex",
  "serde",
@@ -2016,9 +2016,9 @@ dependencies = [
 [[package]]
 name = "laravel-rust-database-macros"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
- "laravel-rust-macro-support 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-macro-support 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2049,7 +2049,7 @@ dependencies = [
 [[package]]
 name = "laravel-rust-events"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2057,11 +2057,11 @@ dependencies = [
  "hmac",
  "inertia-laravel-rust",
  "inventory",
- "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-database 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-http 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-queue 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-queue-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-database 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-http 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-queue 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-queue-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "md-5",
  "serde",
  "serde_json",
@@ -2091,16 +2091,16 @@ dependencies = [
 [[package]]
 name = "laravel-rust-feature"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "anyhow",
  "axum",
  "futures-util",
  "inventory",
- "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-database 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-http 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-database 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-http 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "serde",
  "serde_json",
  "tower",
@@ -2171,7 +2171,7 @@ dependencies = [
 [[package]]
 name = "laravel-rust-http"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2197,12 +2197,12 @@ dependencies = [
  "inventory",
  "ipnet",
  "jiff 1.1.0",
- "laravel-rust-cache 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-client 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-http-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-redis 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-cache 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-client 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-http-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-redis 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "laravel-vite-rust",
  "matchit 0.8.4",
  "mime_guess",
@@ -2245,9 +2245,9 @@ dependencies = [
 [[package]]
 name = "laravel-rust-http-macros"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
- "laravel-rust-macro-support 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-macro-support 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2267,7 +2267,7 @@ dependencies = [
 [[package]]
 name = "laravel-rust-macro-support"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2289,9 +2289,9 @@ dependencies = [
 [[package]]
 name = "laravel-rust-macros"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
- "laravel-rust-macro-support 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-macro-support 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2300,9 +2300,9 @@ dependencies = [
 [[package]]
 name = "laravel-rust-model-macros"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
- "laravel-rust-macro-support 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-macro-support 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "pluralizer",
  "proc-macro2",
  "quote",
@@ -2340,7 +2340,7 @@ dependencies = [
 [[package]]
 name = "laravel-rust-notifications"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "anyhow",
  "axum",
@@ -2349,10 +2349,10 @@ dependencies = [
  "futures-util",
  "hmac",
  "inventory",
- "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-http 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-queue 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-queue-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-http 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-queue 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-queue-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "mail-builder",
  "mime_guess",
  "percent-encoding",
@@ -2395,20 +2395,20 @@ dependencies = [
 [[package]]
 name = "laravel-rust-queue"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "clap",
  "comfy-table",
  "futures-util",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-cache 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-client 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-console 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-database 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-queue-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-redis 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-cache 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-client 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-console 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-database 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-queue-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-redis 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "reqwest",
  "serde",
  "serde_json",
@@ -2434,9 +2434,9 @@ dependencies = [
 [[package]]
 name = "laravel-rust-queue-macros"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
- "laravel-rust-macro-support 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-macro-support 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2460,11 +2460,11 @@ dependencies = [
 [[package]]
 name = "laravel-rust-redis"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "futures-util",
  "inventory",
- "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "serde",
  "serde_json",
  "tokio",
@@ -2503,7 +2503,7 @@ dependencies = [
 [[package]]
 name = "laravel-rust-schedule"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "bytes",
  "clap",
@@ -2513,12 +2513,12 @@ dependencies = [
  "hex",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-cache 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-console 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-events 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-queue 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-cache 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-console 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-events 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-queue 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "libc",
  "serde",
  "serde_json",
@@ -2545,10 +2545,10 @@ dependencies = [
 [[package]]
 name = "laravel-rust-validation-macros"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "jiff 1.1.0",
- "laravel-rust-macro-support 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-macro-support 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "proc-macro2",
  "quote",
  "regex",
@@ -2587,7 +2587,7 @@ dependencies = [
 [[package]]
 name = "laravel-rust-workflow"
 version = "0.3.0"
-source = "git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f#44b99c4736b57eb1e5ed9b9df07f5ed701d1313f"
+source = "git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9#6965fd5b2f9e7cf65d360072f463b527ec0276d9"
 dependencies = [
  "axum",
  "clap",
@@ -2596,12 +2596,12 @@ dependencies = [
  "http",
  "inventory",
  "jiff 1.1.0",
- "laravel-rust-console 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-database 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-http 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-queue 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-rust-queue-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust-console 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-core 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-database 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-http 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-queue 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
+ "laravel-rust-queue-macros 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -2637,7 +2637,7 @@ dependencies = [
  "http-body",
  "inertia-laravel-rust",
  "js-sys",
- "laravel-rust 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
+ "laravel-rust 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=6965fd5b2f9e7cf65d360072f463b527ec0276d9)",
  "laravel-workers-build",
  "laravel-workers-commands",
  "minijinja",
