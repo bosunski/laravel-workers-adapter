@@ -265,8 +265,12 @@ The generated `workers/entry.rs` exports the fetch handler and embeds the
 starter’s views and Vite tags:
 
 ```rust
-laravel_workers::worker_entry!(crate::configure(), views = "../resources/views");
+laravel_workers::worker_entry!(crate::configure());
 ```
+
+With Vite enabled, the default directory is `../resources/views` relative to
+`workers/Cargo.toml`. For another directory, pass `views = "../resources/templates"`
+as the second argument.
 
 Add the starter macro inside your existing `impl inertia::Middleware`. The
 macro provides the root view, asset version, and renderer on Wasm.

@@ -127,13 +127,16 @@ async fn setup(
     let vite_entry = ["resources/js/app.tsx", "resources/js/app.ts"]
         .into_iter()
         .find(|entry| root.join(entry).is_file());
-    let entry_source = if ssr
-        && features.iter().any(|feature| feature == "vite")
+    let vite = features.iter().any(|feature| feature == "vite");
+    if ssr
+        && vite
         && let Some(entry) = vite_entry
     {
         build_features.push("vite-build");
         build_steps.push_str(&format!("    laravel_workers::vite_build::generate(\"../public\", {entry:?}, \"resources/js/pages/\")?;\n"));
-        "laravel_workers::worker_entry!(crate::configure(), views = \"../resources/views\");\n"
+    }
+    let entry_source = if vite && !build_features.contains(&"vite-build") {
+        "laravel_workers::worker_entry!(crate::configure(), views = false);\n"
     } else {
         "laravel_workers::worker_entry!(crate::configure());\n"
     };

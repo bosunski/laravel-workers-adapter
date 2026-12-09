@@ -82,13 +82,20 @@ pub async fn serve(
         .try_into()
 }
 
-/// Export the scaffold's fetch handler. Pass `views` to embed the app's Vite views.
+/// Export the fetch handler, embedding `../resources/views` when Vite is enabled.
+/// Use `views = "path"` for a custom directory or `views = false` to skip embedding.
 #[macro_export]
 macro_rules! worker_entry {
-    ($app:expr, views = $views:literal $(,)?) => {
-        $crate::worker_entry!($crate::vite_views!($app, $views));
-    };
     ($app:expr $(,)?) => {
+        $crate::__worker_default_entry!($app);
+    };
+    ($app:expr, views = false $(,)?) => {
+        $crate::worker_entry!(@fetch $app);
+    };
+    ($app:expr, views = $views:literal $(,)?) => {
+        $crate::worker_entry!(@fetch $crate::vite_views!($app, $views));
+    };
+    (@fetch $app:expr) => {
         #[::worker::event(fetch)]
         async fn fetch(
             request: ::worker::HttpRequest,
@@ -97,5 +104,23 @@ macro_rules! worker_entry {
         ) -> ::worker::Result<::worker::Response> {
             $crate::starter::serve($app, request, env).await
         }
+    };
+}
+
+#[cfg(feature = "vite")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __worker_default_entry {
+    ($app:expr) => {
+        $crate::worker_entry!($app, views = "../resources/views");
+    };
+}
+
+#[cfg(not(feature = "vite"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __worker_default_entry {
+    ($app:expr) => {
+        $crate::worker_entry!(@fetch $app);
     };
 }
