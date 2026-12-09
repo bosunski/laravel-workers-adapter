@@ -230,12 +230,12 @@ existing plugins list. Keep the rest of the Vite config.
 ```ts
 import { workersInertia } from 'laravel-workers-vite'
 
-// Inside the plugins list, using the mode from your Vite config callback.
-workersInertia(mode)
+// Inside the plugins list.
+workersInertia()
 ```
 
 React is the default. For Vue or Svelte, pass `"vue"` or `"svelte"` as the
-second argument. The plugin uses standard Inertia settings for native builds.
+second argument after the Vite mode. The plugin uses standard Inertia settings for native builds.
 
 ```sh
 npm run build

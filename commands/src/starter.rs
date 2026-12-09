@@ -22,30 +22,20 @@ pub fn configure(root: &Path, rev: &str, dry_run: bool, console: &mut Console) -
     let package: serde_json::Value = serde_json::from_slice(&fs::read(root.join("package.json"))?)?;
     let mut edits = Vec::new();
 
-    if !vite.contains("workersInertia(mode)") {
+    if !vite.contains("from 'laravel-workers-vite'") {
         let import = "import inertia from '@inertiajs/vite';";
-        if vite.matches(import).count() != 1
-            || vite.matches("export default defineConfig({").count() != 1
-            || vite.matches("inertia(),").count() != 1
-            || !vite.trim_end().ends_with("});")
-        {
+        if vite.matches(import).count() != 1 || vite.matches("inertia(),").count() != 1 {
             return Err(Error::msg(
-                "Custom vite.config.ts: configure workersInertia(mode) before running setup. See the Inertia SSR section of the adapter README.",
+                "Custom vite.config.ts: add workersInertia() to your plugins before running setup. See the Inertia SSR section of the adapter README.",
             ));
         }
         let source = vite
-            .trim_end()
-            .trim_end_matches("});")
             .replace(
                 import,
                 "import { workersInertia } from 'laravel-workers-vite';",
             )
-            .replace(
-                "export default defineConfig({",
-                "export default defineConfig(({ mode }) => ({",
-            )
-            .replace("inertia(),", "workersInertia(mode),");
-        edits.push(("vite.config.ts", format!("{source}}}));\n")));
+            .replace("inertia(),", "workersInertia(),");
+        edits.push(("vite.config.ts", source));
     }
 
     if !middleware.contains("laravel_workers::inertia_starter!()") {
@@ -59,7 +49,10 @@ pub fn configure(root: &Path, rev: &str, dry_run: bool, console: &mut Console) -
                 "Custom Inertia middleware: integrate the Worker root view, asset version and SSR hooks before running setup. See the adapter README.",
             ));
         }
-        edits.push((MIDDLEWARE, middleware.replace(header, &format!("{header}\n    #[cfg(target_arch = \"wasm32\")]\n    laravel_workers::inertia_starter!();\n"))));
+        let hooks = format!(
+            "{header}\n    #[cfg(target_arch = \"wasm32\")]\n    laravel_workers::inertia_starter!();\n"
+        );
+        edits.push((MIDDLEWARE, middleware.replace(header, &hooks)));
     }
 
     if package

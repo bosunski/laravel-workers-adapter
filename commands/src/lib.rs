@@ -71,7 +71,8 @@ async fn setup(
     if root.join("public").is_dir() {
         config["assets"] = json!({ "directory": "../public" });
     }
-    let official = starter::detected(root);
+    // Existing Worker manifests may point at custom bindings or a different adapter revision.
+    let official = !root.join("workers/Cargo.toml").exists() && starter::detected(root);
     let mut adapter_features = adapter_features;
     if official {
         for feature in ["vite", "inertia-ssr", "d1-database"] {
@@ -79,6 +80,10 @@ async fn setup(
                 adapter_features.push(feature.into());
             }
         }
+        config["build"]["watch_dir"]
+            .as_array_mut()
+            .expect("watch directories")
+            .extend(["../resources", "../database", "../vite.config.ts"].map(|path| json!(path)));
         config["build"]["command"] = json!(
             "npm --prefix .. run build && npm --prefix .. run build -- --ssr --mode workers-ssr && worker-build --release"
         );
