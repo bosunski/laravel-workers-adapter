@@ -148,11 +148,39 @@ through Cargo, use `cargo run -- workers:dev` from the app root.
 
 ### Upgrade from Laravel 0.2
 
-Upgrade the native app to Laravel 0.3.0 and update its adapter dependency.
-For an existing Worker, update both the adapter revision and the Laravel fork
-revision in `workers/Cargo.toml`, then rerun `laravel workers:dev` to refresh
-the Worker lockfile. Setup keeps existing manifests. Apps staying on Laravel
-0.2.0 can use [adapter v0.1.0](https://github.com/bosunski/laravel-workers-adapter/releases/tag/v0.1.0).
+This example upgrades a Laravel Rust 0.2.0 app from adapter v0.1.0 to v0.2.0.
+Its Worker maps the Laravel connection `d1` to a custom Wrangler binding named
+`CATALOG_DB`. The app tracks both Cargo lockfiles.
+
+1. In the app’s `Cargo.toml`, update `laravel-rust` to `=0.3.0` and the
+   `laravel-workers` Git tag to `v0.2.0`. Keep your existing features.
+2. In `workers/Cargo.toml`, update the two dependency revisions.
+
+   | Dependency | v0.1.0 revision | v0.2.0 revision |
+   | --- | --- | --- |
+   | `laravel-workers` | `9734d7a6` | `1508e25618d1a5b65ed52cb8cd8917ea2dd59c8e` |
+   | `laravel-rust` | `e12840b7` | `4fda2a024ec7f4879f8297ffda93fb49168e3f8a` |
+
+3. From the app root, run `cargo run -- workers:dev` and request a route that
+   uses D1. Cargo refreshes the app lockfile when it builds the command and
+   the Worker lockfile when Wrangler builds the Worker.
+
+After the upgrade, the route could still read the row saved through `CATALOG_DB`.
+The binding in `workers/wrangler.jsonc` and its mapping in `workers/entry.rs`
+carried over. Only the manifests and their lockfiles changed.
+
+```console
+$ git diff --name-only
+Cargo.lock
+Cargo.toml
+workers/Cargo.lock
+workers/Cargo.toml
+```
+
+Rerunning `workers:setup` keeps existing Worker files. To adopt the new Wasm
+size settings as well, merge the [release settings](#generate-the-worker-files)
+into `workers/Cargo.toml`. Apps staying on Laravel Rust 0.2.0 can use
+[adapter v0.1.0](https://github.com/bosunski/laravel-workers-adapter/releases/tag/v0.1.0).
 
 ### Next steps
 
