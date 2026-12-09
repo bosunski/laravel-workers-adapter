@@ -1,7 +1,0 @@
-use worker::{Context, Env, HttpRequest, Response, event};
-
-#[event(fetch)]
-async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<Response> {
-    let app = {{app}};
-    laravel_workers::starter::serve(app, request, env).await
-}

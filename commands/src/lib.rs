@@ -127,16 +127,16 @@ async fn setup(
     let vite_entry = ["resources/js/app.tsx", "resources/js/app.ts"]
         .into_iter()
         .find(|entry| root.join(entry).is_file());
-    let mut app = "crate::configure()";
-    if ssr
+    let entry_source = if ssr
         && features.iter().any(|feature| feature == "vite")
         && let Some(entry) = vite_entry
     {
         build_features.push("vite-build");
         build_steps.push_str(&format!("    laravel_workers::vite_build::generate(\"../public\", {entry:?}, \"resources/js/pages/\")?;\n"));
-        app = "laravel_workers::vite_views!(crate::configure(), \"../resources/views\")";
-    }
-    let entry_source = include_str!("entry.rs.txt").replace("{{app}}", app);
+        "laravel_workers::worker_entry!(crate::configure(), views = \"../resources/views\");\n"
+    } else {
+        "laravel_workers::worker_entry!(crate::configure());\n"
+    };
     let build_script = format!(
         "fn main() -> Result<(), Box<dyn std::error::Error>> {{\n{build_steps}    Ok(())\n}}\n"
     );
@@ -151,7 +151,7 @@ async fn setup(
     let mut files = vec![
         ("workers/Cargo.toml", manifest.as_str()),
         ("workers/wrangler.jsonc", config.as_str()),
-        ("workers/entry.rs", entry_source.as_str()),
+        ("workers/entry.rs", entry_source),
         ("workers/.gitignore", ignore.as_str()),
         (
             "workers/rust-toolchain.toml",

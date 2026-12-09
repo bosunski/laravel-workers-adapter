@@ -81,3 +81,21 @@ pub async fn serve(
         .await?
         .try_into()
 }
+
+/// Export the scaffold's fetch handler. Pass `views` to embed the app's Vite views.
+#[macro_export]
+macro_rules! worker_entry {
+    ($app:expr, views = $views:literal $(,)?) => {
+        $crate::worker_entry!($crate::vite_views!($app, $views));
+    };
+    ($app:expr $(,)?) => {
+        #[::worker::event(fetch)]
+        async fn fetch(
+            request: ::worker::HttpRequest,
+            env: ::worker::Env,
+            _: ::worker::Context,
+        ) -> ::worker::Result<::worker::Response> {
+            $crate::starter::serve($app, request, env).await
+        }
+    };
+}

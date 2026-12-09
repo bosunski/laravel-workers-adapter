@@ -261,11 +261,11 @@ revision under `[build-dependencies]` with `vite-build` enabled. In
 laravel_workers::vite_build::starter()?;
 ```
 
-In `workers/entry.rs`, wrap the application builder before registering
-your routes and bindings:
+The generated `workers/entry.rs` exports the fetch handler and embeds the
+starter’s views and Vite tags:
 
 ```rust
-let app = laravel_workers::vite_views!(crate::configure(), "../resources/views");
+laravel_workers::worker_entry!(crate::configure(), views = "../resources/views");
 ```
 
 Add the starter macro inside your existing `impl inertia::Middleware`. The
