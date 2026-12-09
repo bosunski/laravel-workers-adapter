@@ -21,7 +21,7 @@ From the directory containing the app's `Cargo.toml`, add the adapter with
 native console commands enabled.
 
 ```sh
-cargo add laravel-workers --git https://github.com/bosunski/laravel-workers-adapter --branch main --features commands
+cargo add laravel-workers --git https://github.com/bosunski/laravel-workers-adapter --tag v0.2.0 --features commands
 ```
 
 The Worker uses the adapter revision from your app's `Cargo.lock`. [Tagged releases](https://github.com/bosunski/laravel-workers-adapter/releases)
@@ -790,7 +790,7 @@ such as `ApplicationBuilder`.
 crate-type = ["cdylib"]
 
 [dependencies]
-laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter", branch = "main" }
+laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter", tag = "v0.2.0" }
 laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "4fda2a024ec7f4879f8297ffda93fb49168e3f8a", default-features = false }
 worker = { version = "=0.9.0", features = ["http"] }
 ```
