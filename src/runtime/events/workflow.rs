@@ -199,7 +199,15 @@ impl Invocation {
 /// Register a Cloudflare entry point for a Laravel workflow. Use this in a plain
 /// Laravel route file and pass `W::NAME` to the JavaScript entry point factory.
 pub fn register<W: laravel::workflow::Workflow>(route: &mut laravel::routing::Router) {
-    let name = String::from(worker::js_sys::encode_uri_component(W::NAME));
+    register_as::<W>(route, W::NAME);
+}
+
+/// Register a workflow under the entry point name used by Worker setup.
+pub fn register_as<W: laravel::workflow::Workflow>(
+    route: &mut laravel::routing::Router,
+    name: &str,
+) {
+    let name = String::from(worker::js_sys::encode_uri_component(name));
     route
         .post(&format!("/_laravel/workflows/{name}"), handle::<W>)
         .middleware(laravel::http::middleware::Timeout::none());

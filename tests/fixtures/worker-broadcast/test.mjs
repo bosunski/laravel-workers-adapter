@@ -77,3 +77,16 @@ test('authorized sockets retain their identity and receive broadcasts after evic
     bob.socket.close(1000, 'leaving');
     assert.deepEqual(await alice.next(), presence(1));
 });
+
+test('the broadcast Worker also runs its exported Laravel workflow', { timeout: 30000 }, async () => {
+    const worker = server.getWorker('worker-broadcast');
+    const env = await worker.getEnv();
+    const id = crypto.randomUUID();
+
+    const run = await env.Followup.create({ id, params: { service: 'Checkout' } });
+    const instance = await worker.introspectWorkflowInstance('Followup', id);
+    await instance.waitForStatus('complete');
+
+    const status = await run.status();
+    assert.equal(status.output, 'Follow up with Checkout');
+});

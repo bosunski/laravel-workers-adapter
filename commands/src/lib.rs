@@ -5,6 +5,8 @@ use std::{
     process::Command,
 };
 
+mod workflows;
+
 use laravel::{Error, Result, console::Console, container::Registrar, foundation::ServiceProvider};
 use serde_json::json;
 use toml::{Table, Value};
@@ -42,6 +44,7 @@ async fn setup(
     #[arg(long)] name: Option<String>,
     #[arg(long)] dry_run: bool,
     #[arg(long, value_delimiter = ',')] adapter_features: Vec<String>,
+    #[arg(long, value_name = "RUST_TYPE")] workflow: Vec<String>,
     console: &mut Console,
 ) -> Result<()> {
     let root = &laravel::config().app.base_path;
@@ -81,22 +84,92 @@ async fn setup(
     } else {
         ""
     };
-    let entry_source = include_str!("entry.rs.txt").replace("{{broadcast}}", connection);
+    let workflows = workflows::Declarations::parse(&workflow, name, broadcasting)?;
+    let mut features = adapter_features;
+    let mut build_features = Vec::new();
+    let mut build_steps = String::new();
+    let mut ignore = String::from("/.dev.vars\n/.tools/\n/.wrangler/\n/build/\n/target/\n");
+    if !workflows.is_empty() {
+        if !features.iter().any(|feature| feature == "workflows") {
+            features.push("workflows".into());
+        }
+        config["workflows"] = workflows.bindings();
+        config["main"] = json!(".entry.mjs");
+        build_features.extend(["entrypoint-build", "workflows"]);
+        build_steps.push_str(&workflows.build_step(broadcasting));
+        ignore.push_str("/.entry.mjs\n");
+    }
+
+    let ssr = features.iter().any(|feature| feature == "inertia-ssr");
+    if ssr {
+        ignore.push_str("/.ssr/\n");
+    }
+    let vite_entry = ["resources/js/app.tsx", "resources/js/app.ts"]
+        .into_iter()
+        .find(|entry| root.join(entry).is_file());
+    let mut app = "crate::configure()";
+    if ssr
+        && features.iter().any(|feature| feature == "vite")
+        && let Some(entry) = vite_entry
+    {
+        build_features.push("vite-build");
+        build_steps.push_str(&format!("    laravel_workers::vite_build::generate(\"../public\", {entry:?}, \"resources/js/pages/\")?;\n"));
+        app = "laravel_workers::vite_views!(crate::configure(), \"../resources/views\")";
+    }
+    let entry_source = include_str!("entry.rs.txt")
+        .replace("{{app}}", app)
+        .replace("{{routes}}", &workflows.registration())
+        .replace("{{broadcast}}", connection);
+    let build_script = format!(
+        "fn main() -> Result<(), Box<dyn std::error::Error>> {{\n{build_steps}    Ok(())\n}}\n"
+    );
+    if !build_features.is_empty() {
+        config["build"]["watch_dir"]
+            .as_array_mut()
+            .expect("watch directories")
+            .push(json!("build.rs"));
+    }
     let config = format!("{}\n", serde_json::to_string_pretty(&config)?);
-    let manifest = project.worker_manifest(&adapter_features)?;
-    let files = [
+    let manifest = project.worker_manifest(&features, &build_features)?;
+    let mut files = vec![
         ("workers/Cargo.toml", manifest.as_str()),
         ("workers/wrangler.jsonc", config.as_str()),
         ("workers/entry.rs", entry_source.as_str()),
-        (
-            "workers/.gitignore",
-            "/.dev.vars\n/.tools/\n/.wrangler/\n/build/\n/target/\n",
-        ),
+        ("workers/.gitignore", ignore.as_str()),
         (
             "workers/rust-toolchain.toml",
             include_str!("../../rust-toolchain.toml"),
         ),
     ];
+    if !build_features.is_empty() {
+        let manifest_path = root.join("workers/Cargo.toml");
+        if manifest_path.exists() && !root.join("workers/build.rs").exists() {
+            let existing = fs::read_to_string(manifest_path)?.parse::<Table>()?;
+            let enabled = existing
+                .get("build-dependencies")
+                .and_then(|dependencies| dependencies.get("laravel-workers"))
+                .and_then(|adapter| adapter.get("features"))
+                .and_then(Value::as_array);
+            let missing: Vec<_> = build_features
+                .iter()
+                .copied()
+                .filter(|feature| {
+                    !enabled.is_some_and(|features| {
+                        features
+                            .iter()
+                            .any(|value| value.as_str() == Some(*feature))
+                    })
+                })
+                .collect();
+            if !missing.is_empty() {
+                return Err(Error::msg(format!(
+                    "To generate workers/build.rs with your existing workers/Cargo.toml, enable {} on the laravel-workers build dependency.",
+                    missing.join(", ")
+                )));
+            }
+        }
+        files.push(("workers/build.rs", build_script.as_str()));
+    }
     let entry =
         "#[cfg(target_arch = \"wasm32\")]\n#[path = \"../workers/entry.rs\"]\nmod workers_entry;";
     let lib = root.join("src/lib.rs");
@@ -253,7 +326,7 @@ impl Project {
         })
     }
 
-    fn worker_manifest(&self, features: &[String]) -> Result<String> {
+    fn worker_manifest(&self, features: &[String], build_features: &[&str]) -> Result<String> {
         let mut dependencies = self.dependencies.clone();
         let laravel = framework_dependency(dependencies.remove("laravel-rust").as_ref())?;
         dependencies.retain(|name, dependency| {
@@ -300,6 +373,19 @@ impl Project {
             .as_table()
             .cloned()
             .expect("Worker manifest is a table");
+        if features.iter().any(|feature| feature == "inertia-ssr") {
+            dependencies
+                .entry("wasm-bindgen")
+                .or_insert_with(|| Value::String("0.2".into()));
+        }
+        if !build_features.is_empty() {
+            let mut adapter = dependencies["laravel-workers"].clone();
+            adapter["features"] = toml::Value::try_from(build_features)?;
+            manifest.insert(
+                "build-dependencies".into(),
+                Value::Table(Table::from_iter([("laravel-workers".into(), adapter)])),
+            );
+        }
         manifest.insert("dependencies".into(), Value::Table(dependencies));
         Ok(toml::to_string_pretty(&manifest)?)
     }
@@ -392,7 +478,9 @@ mod tests {
             adapter_rev: "test-revision".into(),
             dependencies: app_dependencies.parse()?,
         };
-        Ok(project.worker_manifest(&["inertia-ssr".into()])?.parse()?)
+        Ok(project
+            .worker_manifest(&["inertia-ssr".into()], &[])?
+            .parse()?)
     }
 
     #[test]

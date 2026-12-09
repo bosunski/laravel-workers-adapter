@@ -1,7 +1,8 @@
 {
   "name": "worker-broadcast",
-  "main": "build/worker/shim.mjs",
+  "main": ".entry.mjs",
   "compatibility_date": "2026-12-04",
+  "workflows": [{ "binding": "Followup", "class_name": "Followup", "name": "worker-broadcast-followup" }],
   "vars": { "APP_KEY": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "BROADCAST_PRESENCE_EVENT": "room.presence" },
   "durable_objects": { "bindings": [{ "name": "LIVE", "class_name": "LaravelBroadcastChannel" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LaravelBroadcastChannel"] }]

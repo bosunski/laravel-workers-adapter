@@ -2,3 +2,4 @@
 /target/
 /.wrangler/
 /Cargo.lock
+/.entry.mjs

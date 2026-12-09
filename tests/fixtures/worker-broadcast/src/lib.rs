@@ -1,5 +1,28 @@
 use laravel::http::{Request, Response};
+use laravel::queue::Queueable;
+use laravel::workflow::{Run, StepOptions, workflow};
 use worker::{Context, Env, HttpRequest, event};
+
+#[derive(Queueable)]
+struct Followup {
+    service: String,
+}
+
+#[workflow(name = "incidents.followup")]
+impl Followup {
+    async fn handle(self, run: &Run) -> laravel::Result<String> {
+        let options = StepOptions {
+            tries: 1,
+            backoff: vec![],
+            timeout: None,
+        };
+        run.step_with("Prepare follow-up", options, move || {
+            let service = self.service.clone();
+            async move { Ok(format!("Follow up with {service}")) }
+        })
+        .await
+    }
+}
 
 async fn subscribe(request: Request) -> laravel::Result<Response> {
     let identity = match request.header("authorization") {
@@ -30,6 +53,7 @@ async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<wor
     let origin = laravel_workers::starter::request_origin(&request)?;
     let app = laravel::Application::configure().with_routing(|routes, _| {
         routes.routes(|router| {
+            laravel_workers::workflow::register_as::<Followup>(router, "Followup");
             router.get("/join", subscribe);
             router.post("/emit/others", publish);
             router.post("/emit/all", publish);

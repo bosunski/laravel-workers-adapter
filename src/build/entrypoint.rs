@@ -11,6 +11,7 @@ pub struct Entrypoint<'a> {
 
 enum Export<'a> {
     DurableObject(&'a str),
+    RustBroadcastReceiver,
     #[cfg(feature = "broadcasting")]
     BroadcastReceiver {
         presence_event: Option<&'a str>,
@@ -34,6 +35,13 @@ impl<'a> Entrypoint<'a> {
     /// Export a Rust Durable Object under the same name as its workers-rs class.
     pub fn durable_object(&mut self, class: &'a str) -> &mut Self {
         self.exports.push((class, Export::DurableObject(class)));
+        self
+    }
+
+    /// Re-export the built-in Rust receiver when this module is Wrangler's main entry.
+    pub fn rust_broadcast_receiver(&mut self) -> &mut Self {
+        self.exports
+            .push(("LaravelBroadcastChannel", Export::RustBroadcastReceiver));
         self
     }
 
@@ -97,6 +105,7 @@ impl<'a> Entrypoint<'a> {
             }
 
             let class = match export {
+                Export::RustBroadcastReceiver => "wasm.LaravelBroadcastChannel".to_owned(),
                 Export::DurableObject(class) => {
                     let class = json!(class);
                     format!("wasm[{class}].exposeClass(wasm[{class}])")
