@@ -51,10 +51,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git merge-base --is-ancestor HEAD origin/main
-          metadata=$(cargo metadata --locked --no-deps --format-version 1)
-          version=$(jq -er '.packages[0].version' <<<"$metadata")
-          framework_tag=$(jq -er '.packages[0].metadata.workers["framework-tag"]' <<<"$metadata")
-          framework_pin=$(jq -er '.packages[0].dependencies[] | select(.name == "laravel-rust" and .rename == null) | .source | split("rev=")[1]' <<<"$metadata")
+          metadata=$(cargo metadata --locked --no-deps --format-version 1 | jq -e '.packages[] | select(.name == "laravel-workers")')
+          version=$(jq -er '.version' <<<"$metadata")
+          framework_tag=$(jq -er '.metadata.workers["framework-tag"]' <<<"$metadata")
+          framework_pin=$(jq -er '.dependencies[] | select(.name == "laravel-rust" and .rename == null) | .source | split("rev=")[1]' <<<"$metadata")
           test "$GITHUB_REF_NAME" = "v$version"
           test "$(git ls-remote https://github.com/bosunski/rust-framework.git "refs/tags/$framework_tag^{}" | cut -f 1)" = "$framework_pin"
           cat >"$RUNNER_TEMP/release-notes.md" <<NOTES

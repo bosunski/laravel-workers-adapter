@@ -74,14 +74,14 @@ async fn setup(
     let files = [
         ("workers/Cargo.toml", manifest.as_str()),
         ("workers/wrangler.jsonc", config.as_str()),
-        ("workers/entry.rs", include_str!("commands/entry.rs.txt")),
+        ("workers/entry.rs", include_str!("entry.rs.txt")),
         (
             "workers/.gitignore",
             "/.dev.vars\n/.tools/\n/.wrangler/\n/build/\n/target/\n",
         ),
         (
             "workers/rust-toolchain.toml",
-            include_str!("../rust-toolchain.toml"),
+            include_str!("../../rust-toolchain.toml"),
         ),
     ];
     let entry =
@@ -231,7 +231,6 @@ impl Project {
             .and_then(Value::as_table)
             .cloned()
             .unwrap_or_default();
-        dependencies.remove("laravel-rust");
         dependencies.remove("laravel-workers");
         Ok(Self {
             name,
@@ -242,12 +241,22 @@ impl Project {
     }
 
     fn worker_manifest(&self, features: &[String]) -> Result<String> {
-        let framework = include_str!("../Cargo.toml").parse::<Table>()?;
-        let laravel =
-            framework["target"]["cfg(target_arch = \"wasm32\")"]["dependencies"]["laravel-rust"]
-                .clone();
         let mut dependencies = self.dependencies.clone();
-        dependencies.insert("laravel-rust".into(), laravel);
+        let laravel = framework_dependency(dependencies.remove("laravel-rust").as_ref())?;
+        dependencies.retain(|name, dependency| {
+            let package = dependency
+                .get("package")
+                .and_then(Value::as_str)
+                .unwrap_or(name);
+            if package == "mimalloc" {
+                return false;
+            }
+            if package == "tokio" {
+                restrict_tokio_features(dependency);
+            }
+            true
+        });
+        dependencies.insert("laravel-rust".into(), Value::Table(laravel));
         dependencies.insert(
             "laravel-workers".into(),
             toml::Value::try_from(json!({
@@ -267,9 +276,12 @@ impl Project {
                 "edition": "2024",
                 "rust-version": "1.99",
                 "publish": false,
+                "metadata": { "wasm-pack": { "profile": { "release": {
+                    "wasm-opt": ["-Oz", "--strip-debug", "--strip-producers"]
+                } } } },
             },
             "lib": { "name": "app", "path": "../src/lib.rs", "crate-type": ["cdylib"] },
-            "profile": { "release": { "opt-level": "z", "lto": true, "codegen-units": 1 } },
+            "profile": { "release": { "opt-level": "z", "lto": true, "codegen-units": 1, "strip": "debuginfo" } },
         }))?;
         let mut manifest = manifest
             .as_table()
@@ -278,6 +290,69 @@ impl Project {
         manifest.insert("dependencies".into(), Value::Table(dependencies));
         Ok(toml::to_string_pretty(&manifest)?)
     }
+}
+
+fn framework_dependency(app: Option<&Value>) -> Result<Table> {
+    let adapter = include_str!("../../Cargo.toml").parse::<Table>()?;
+    let mut framework =
+        adapter["target"]["cfg(target_arch = \"wasm32\")"]["dependencies"]["laravel-rust"]
+            .as_table()
+            .expect("adapter pins the framework in a dependency table")
+            .clone();
+    let Some(app) = app else {
+        return Ok(framework);
+    };
+
+    framework["default-features"] = Value::Boolean(
+        app.get("default-features")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    );
+    if let Some(features) = app.get("features").and_then(Value::as_array) {
+        let portable = [
+            "default",
+            "database",
+            "database-external-sqlite",
+            "inertia",
+            "minijinja",
+            "opentelemetry",
+            "search",
+        ];
+        framework.insert(
+            "features".into(),
+            Value::Array(
+                features
+                    .iter()
+                    .filter(|value| {
+                        value
+                            .as_str()
+                            .is_some_and(|feature| portable.contains(&feature))
+                    })
+                    .cloned()
+                    .collect(),
+            ),
+        );
+    }
+    Ok(framework)
+}
+
+fn restrict_tokio_features(dependency: &mut Value) {
+    let Some(features) = dependency.get_mut("features").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let supported = ["sync", "macros", "io-util", "rt", "time"];
+    let full = features.iter().any(|value| value.as_str() == Some("full"));
+    let runtime = features
+        .iter()
+        .any(|value| value.as_str() == Some("rt-multi-thread"));
+    *features = supported
+        .into_iter()
+        .filter(|feature| {
+            full || (*feature == "rt" && runtime)
+                || features.iter().any(|value| value.as_str() == Some(feature))
+        })
+        .map(|feature| Value::String(feature.into()))
+        .collect();
 }
 
 fn status(path: PathBuf) -> &'static str {
@@ -291,4 +366,83 @@ fn create_file(path: &Path, contents: &str) -> Result<()> {
         .open(path)?
         .write_all(contents.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(app_dependencies: &str) -> Result<Table> {
+        let project = Project {
+            name: "example".into(),
+            framework_version: "0.3.0".into(),
+            adapter_rev: "test-revision".into(),
+            dependencies: app_dependencies.parse()?,
+        };
+        Ok(project.worker_manifest(&["inertia-ssr".into()])?.parse()?)
+    }
+
+    #[test]
+    fn generates_a_worker_manifest_from_starter_dependencies() -> Result<()> {
+        let worker = manifest(
+            r#"
+            laravel-rust = { version = "0.3", features = ["database-sqlite", "redis", "sqs"] }
+            mimalloc = "0.1"
+            tokio = { version = "1", features = ["fs", "io-util", "macros"] }
+            serde = { version = "1", features = ["derive"] }
+        "#,
+        )?;
+        let deps = &worker["dependencies"];
+
+        assert!(deps.get("mimalloc").is_none());
+        assert_eq!(
+            deps["tokio"]["features"],
+            Value::try_from(["macros", "io-util"])?
+        );
+        assert_eq!(deps["serde"]["features"], Value::try_from(["derive"])?);
+        assert_eq!(
+            deps["laravel-rust"]["default-features"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            deps["laravel-rust"]["features"].as_array().unwrap().len(),
+            0
+        );
+        assert_eq!(
+            worker["profile"]["release"]["strip"].as_str(),
+            Some("debuginfo")
+        );
+        assert_eq!(
+            worker["package"]["metadata"]["wasm-pack"]["profile"]["release"]["wasm-opt"],
+            Value::try_from(["-Oz", "--strip-debug", "--strip-producers"])?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_explicit_view_features_and_restricts_renamed_dependencies() -> Result<()> {
+        let worker = manifest(
+            r#"
+            laravel-rust = { version = "0.3", default-features = false, features = ["minijinja", "inertia", "database-postgres"] }
+            allocator = { package = "mimalloc", version = "0.1" }
+            runtime = { package = "tokio", version = "1", features = ["full"] }
+        "#,
+        )?;
+        let deps = &worker["dependencies"];
+
+        assert!(deps.get("allocator").is_none());
+        assert_eq!(
+            deps["runtime"]["features"],
+            Value::try_from(["sync", "macros", "io-util", "rt", "time"])?
+        );
+        assert_eq!(
+            deps["laravel-rust"]["default-features"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            deps["laravel-rust"]["features"],
+            Value::try_from(["minijinja", "inertia"])?
+        );
+        Ok(())
+    }
 }

@@ -2,7 +2,7 @@
 
 > [!WARNING]
 > This is an experimental, independent integration for Laravel Rust. It
-> supports Laravel Rust `0.3.0` and uses the maintained `workers-v0.3.0.1`
+> supports Laravel Rust `0.3.0` and uses the maintained `workers-v0.3.0.2`
 > framework fork for Wasm builds.
 
 `laravel-workers` runs an existing Laravel Rust app on Cloudflare Workers.
@@ -73,12 +73,33 @@ laravel workers:setup --name my-app
 
 | File | Purpose |
 | --- | --- |
-| `workers/Cargo.toml` | Dependencies for the Wasm build. Move native-only dependencies out of this manifest. |
+| `workers/Cargo.toml` | Dependencies and release settings for the Wasm build. |
 | `workers/wrangler.jsonc` | Worker name, assets, and Cloudflare bindings. |
 | `workers/entry.rs` | Passes incoming requests to Laravel. |
 | `workers/rust-toolchain.toml` and `workers/.gitignore` | Pin Rust 1.99.0 and the Wasm target, and ignore local tools, secrets, and build output. |
 
 Setup registers the Wasm module in `src/lib.rs` and keeps generated files on reruns.
+
+The generated manifest keeps Laravel’s default view features unless the app disables
+them, omits the native allocator `mimalloc`, and selects Wasm-compatible Tokio
+features. Review any other app dependencies that require a native runtime.
+
+For an existing Worker, apply these size settings in `workers/Cargo.toml`:
+
+```toml
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "debuginfo"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz", "--strip-debug", "--strip-producers"]
+```
+
+From `workers/`, run `wrangler deploy --dry-run` with worker-build on PATH to
+measure the bundle. Cloudflare’s [Worker size limit](https://developers.cloudflare.com/workers/platform/limits/#worker-size)
+is 64 MiB uncompressed on Free and Paid.
 
 #### Add an integration
 
@@ -288,14 +309,33 @@ pub fn migrate(plan: &mut MigrationPlan<'_>) -> Result<()> {
 }
 ```
 
-If your builder doesn't already register migrations for Wasm, add the
-catalog before calling `D1Migrations::fetch`. The path starts at the Worker
-manifest in `workers/`.
+To share this migration with native SQLite, enable `database-sqlite` on your
+app’s native `laravel-rust` dependency. Add this patch to the native app’s
+workspace-root `Cargo.toml` so the app and `WorkersCommands` use the same
+framework types. Use the exact revision in your generated Worker manifest.
+
+```toml
+[patch.crates-io]
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "4fda2a024ec7f4879f8297ffda93fb49168e3f8a" }
+```
+
+Declare the catalog in `src/app.rs` and register it once in the shared builder.
+Cargo resolves each path from that target’s manifest directory. Both point to
+the same migration files.
 
 ```rust
-// In workers/entry.rs.
-let app = app.with_migrations(laravel::db::migrations!("../database/migrations"));
+#[cfg(not(target_arch = "wasm32"))]
+laravel::db::migrations!(fn catalog = "database/migrations");
+#[cfg(target_arch = "wasm32")]
+laravel::db::migrations!(fn catalog = "../database/migrations");
+
+// In configure():
+let app = laravel::Application::configure().with_migrations(catalog());
 ```
+
+Convert existing D1 migrations to the plan signature above. D1 batches the schema
+changes and migration ledger entry together. An async migration that takes a
+connection or transaction cannot run in that batch.
 
 ```rust
 // In a Laravel handler.
@@ -316,7 +356,7 @@ Use the same catalog for the app and object. Each object has its own ledger.
 
 #### Database sessions
 
-Add the [Laravel sessions table](https://github.com/bosunski/rust-framework/blob/d7b6faf8bdab6d6f6dd4d6a47cee68b0b4c97012/docs/session.md#the-database-session-table)
+Add the [Laravel sessions table](https://github.com/bosunski/rust-framework/blob/4fda2a024ec7f4879f8297ffda93fb49168e3f8a/docs/session.md#the-database-session-table)
 to the catalog using `MigrationPlan`. The built-in `session::table!()`
 opens an interactive transaction, which D1 does not support.
 
@@ -439,7 +479,10 @@ Give it the connection name used by your models and that object's migrations.
 use laravel::db::migrations;
 use laravel_workers::durable_database::DurableLaravel;
 
-let laravel = DurableLaravel::new(state, "timeline", migrations!("timeline-migrations"));
+migrations!(fn timeline_migrations = "timeline-migrations");
+
+// In the object constructor:
+let laravel = DurableLaravel::new(state, "timeline", timeline_migrations());
 ```
 
 - Call `laravel.fetch(builder, request, env).await` from the object's fetch handler. Laravel handles
@@ -748,7 +791,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter", branch = "main" }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "d7b6faf8bdab6d6f6dd4d6a47cee68b0b4c97012", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "4fda2a024ec7f4879f8297ffda93fb49168e3f8a", default-features = false }
 worker = { version = "=0.9.0", features = ["http"] }
 ```
 
