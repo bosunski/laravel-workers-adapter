@@ -314,29 +314,22 @@ Enable `d1-database` and add your database to `workers/wrangler.jsonc`.
 ]
 ```
 
-In `workers/entry.rs`, map `DB` to Laravel's default connection, `d1`.
-Pass the request through the migration runner so Laravel applies the
-schema before serving it.
-
-```rust
-use laravel_workers::{WorkerBindings, database::D1Migrations};
-
-// In the existing fetch handler, after configuring the app.
-let app = WorkerBindings::new(app, &env).d1("d1", "DB")?.finish();
-
-D1Migrations::new("d1").fetch(app, request, env).await?.try_into()
-```
+The default Worker entry maps `DB` to Laravel’s `d1` connection and runs pending
+migrations before serving the first Laravel request in each isolate. A successful
+check is reused for later requests. D1 records applied migrations across isolates.
 
 #### Write the migration and query in Laravel
 
 ```rust
 // database/migrations/2026_12_08_000000_create_labels.rs
-use laravel::{Result, db::MigrationPlan};
+use laravel::db::Transaction;
 
-pub fn migrate(plan: &mut MigrationPlan<'_>) -> Result<()> {
-    plan.create("labels", |table| {
-        table.string("key").primary();
-    })
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create("labels", |table| {
+            table.string("key").primary();
+        })
+        .await
 }
 ```
 
@@ -347,7 +340,7 @@ framework types. Use the exact revision in your generated Worker manifest.
 
 ```toml
 [patch.crates-io]
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "6965fd5b2f9e7cf65d360072f463b527ec0276d9" }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "015c6f37791643b10de469739e74047f35427df2" }
 ```
 
 Declare the catalog once in `src/app.rs`. The generated Worker manifest uses the
@@ -360,9 +353,10 @@ laravel::db::migrations!(fn catalog = "database/migrations");
 let app = laravel::Application::configure().with_migrations(catalog());
 ```
 
-Convert existing D1 migrations to the plan signature above. D1 batches the schema
-changes and migration ledger entry together. An async migration that takes a
-connection or transaction cannot run in that batch.
+Use ordinary schema migrations, including Laravel’s cache, queue, and session
+table macros. D1 commits each migration’s schema changes and ledger entry in one
+batch. Migrations that read rows, issue raw queries, or require SQLite to inspect
+a table before altering it need a native connection.
 
 ```rust
 // In a Laravel handler.
@@ -372,8 +366,7 @@ let count = laravel::db::table("labels").count().await?;
 #### Target a Durable Object database
 
 To run a migration on a [Durable Object connection](#declare-a-class),
-tag it above `pub fn migrate`. Untagged migrations run on the primary
-database. Both use a `MigrationPlan`.
+tag its migration function. Untagged migrations run on the primary database.
 
 ```rust
 #[laravel::db::migration(connection = "inbox")]
@@ -383,14 +376,13 @@ Pass the same catalog to the app and each object. With a targeted catalog,
 native `migrate`, `migrate:fresh`, and `migrate:status` select the migrations for
 the requested connection. Untagged migrations belong to the default connection.
 You can also tag a framework table macro, such as `laravel::queue::tables!()`,
-to keep its transaction-based migration on PostgreSQL. Each database tracks
+to run that migration only on PostgreSQL. Each database tracks
 its own applied migrations.
 
 #### Database sessions
 
-Add the [Laravel sessions table](https://github.com/bosunski/rust-framework/blob/6965fd5b2f9e7cf65d360072f463b527ec0276d9/docs/session.md#the-database-session-table)
-to the catalog using `MigrationPlan`. The built-in `session::table!()`
-opens an interactive transaction, which D1 does not support.
+Add the [Laravel sessions table](https://github.com/bosunski/rust-framework/blob/015c6f37791643b10de469739e74047f35427df2/docs/session.md#the-database-session-table)
+to the catalog with `laravel::session::table!()` if your app does not already create it.
 
 ```rust
 let app = WorkerBindings::new(app, &env)
@@ -833,7 +825,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 laravel-workers = { git = "https://github.com/bosunski/laravel-workers-adapter", tag = "v0.2.0" }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "6965fd5b2f9e7cf65d360072f463b527ec0276d9", default-features = false }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "015c6f37791643b10de469739e74047f35427df2", default-features = false }
 worker = { version = "=0.9.0", features = ["http"] }
 ```
 

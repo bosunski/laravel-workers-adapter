@@ -1,18 +1,17 @@
 #![cfg(target_arch = "wasm32")]
 
+use laravel::foundation::ApplicationBuilder;
 use laravel::{
     db::{SqliteCell, SqliteStatement, connection, migrations, table, values},
     prelude::*,
 };
-use laravel_workers::{WorkerBindings, database::D1Migrations};
-use worker::{Context, Env, HttpRequest, Response, event};
 
 migrations!(fn catalog = "migrations");
 
-#[event(fetch)]
-async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<Response> {
-    let origin = laravel_workers::starter::request_origin(&request)?;
-    let app = laravel::Application::configure()
+laravel_workers::worker_entry!(configure(), views = false);
+
+fn configure() -> ApplicationBuilder {
+    laravel::Application::configure()
         .with_migrations(catalog())
         .with_routing(|routes, _| {
             routes.api(|router| {
@@ -21,14 +20,7 @@ async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<Res
             routes.web(|router| {
                 router.post("/guarded", async || "accepted");
             });
-        });
-    let app = laravel_workers::starter::configure(app, &env, &origin)?;
-    let app = WorkerBindings::new(app, &env).d1("d1", "DB")?.finish();
-
-    D1Migrations::new("d1")
-        .fetch(app, request, env)
-        .await?
-        .try_into()
+        })
 }
 
 async fn labels() -> laravel::Result<Json<serde_json::Value>> {

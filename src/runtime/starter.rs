@@ -75,11 +75,20 @@ pub async fn serve(
     let app = configure(app, &env, &request_origin(&request)?)?;
     let bindings = crate::WorkerBindings::new(app, &env);
     #[cfg(feature = "d1-database")]
-    let bindings = bindings.d1("d1", "DB")?;
+    let response = {
+        use crate::database::D1Migrations;
+        use std::rc::Rc;
 
-    crate::fetch(bindings.finish(), request, env)
-        .await?
-        .try_into()
+        thread_local! {
+            static MIGRATIONS: Rc<D1Migrations> = Rc::new(D1Migrations::new("d1"));
+        }
+        let app = bindings.d1("d1", "DB")?.finish();
+        MIGRATIONS.with(Rc::clone).fetch(app, request, env).await?
+    };
+    #[cfg(not(feature = "d1-database"))]
+    let response = crate::fetch(bindings.finish(), request, env).await?;
+
+    response.try_into()
 }
 
 /// Export the fetch handler, embedding `../resources/views` when Vite is enabled.

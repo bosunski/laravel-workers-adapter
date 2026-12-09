@@ -1,8 +1,10 @@
-use laravel::{Result, db::MigrationPlan};
+use laravel::{Result, db::Transaction};
 
 #[laravel::db::migration(connection = "timeline")]
-pub fn migrate(plan: &mut MigrationPlan<'_>) -> Result<()> {
-    plan.create("timeline_entries", |table| {
-        table.string("id").primary();
-    })
+pub async fn migrate(tx: &mut Transaction<'_>) -> Result<()> {
+    tx.schema()
+        .create("timeline_entries", |table| {
+            table.string("id").primary();
+        })
+        .await
 }
