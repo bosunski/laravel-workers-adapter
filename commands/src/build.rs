@@ -79,7 +79,10 @@ async fn build() -> Result<()> {
         serde_json_lenient::from_str(&fs::read_to_string(workers.join("wrangler.jsonc"))?)?;
     let source = config.entry()?;
     let mut worker_build = Command::new("worker-build");
-    worker_build.current_dir(&workers).arg("--release");
+    worker_build
+        .current_dir(&workers)
+        .env("PATH", super::worker_build_path(&workers)?)
+        .arg("--release");
 
     let manifest: toml::Table = fs::read_to_string(workers.join("Cargo.toml"))?.parse()?;
     let features = manifest
@@ -97,12 +100,15 @@ async fn build() -> Result<()> {
             .find(|entry| root.join(entry).is_file())
     {
         if super::starter::detected(root) {
-            for args in [
-                vec!["run", "build"],
-                vec!["run", "build", "--", "--ssr", "--mode", "workers-ssr"],
-            ] {
-                run(Command::new("npm").current_dir(root).args(args))?;
-            }
+            run(Command::new("npm").current_dir(root).args(["run", "build"]))?;
+            run(Command::new("npm").current_dir(root).args([
+                "run",
+                "build",
+                "--",
+                "--ssr",
+                "--mode",
+                "workers-ssr",
+            ]))?;
         }
         let output = workers.join(".ssr/vite-tags.json");
         fs::create_dir_all(workers.join(".ssr"))?;
@@ -112,11 +118,12 @@ async fn build() -> Result<()> {
             .env("LARAVEL_WORKERS_VITE_TAGS", std::path::absolute(output)?)
             .env("VITE_ASSET_VERSION", version);
     }
+    run(&mut worker_build)?;
     let entry_path = workers.join(".entry.mjs");
     if fs::read_to_string(&entry_path).ok().as_deref() != Some(&source) {
         fs::write(entry_path, source)?;
     }
-    run(&mut worker_build)
+    Ok(())
 }
 
 #[cfg(test)]

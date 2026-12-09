@@ -255,34 +255,7 @@ async fn dev(#[arg(long, default_value_t = 8787)] port: u16) -> Result<u8> {
         writeln!(file, "APP_KEY={key}")?;
     }
 
-    let tools = workers.join(".tools");
-    let path = std::env::join_paths(std::iter::once(tools.join("bin")).chain(
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-    ))?;
-    let worker_build = Command::new("worker-build")
-        .env("PATH", &path)
-        .arg("--version")
-        .output();
-    if !worker_build
-        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"0.9.0")
-    {
-        let installed = Command::new("cargo")
-            .current_dir(&workers)
-            .args([
-                "install",
-                "worker-build",
-                "--version",
-                "=0.9.0",
-                "--locked",
-                "--root",
-            ])
-            .arg(&tools)
-            .status()?;
-        if !installed.success() {
-            return Err(Error::msg("Could not install worker-build 0.9.0."));
-        }
-    }
-
+    let path = worker_build_path(&workers)?;
     let status = Command::new("npx")
         .env("PATH", &path)
         .current_dir(&workers)
@@ -301,6 +274,38 @@ async fn dev(#[arg(long, default_value_t = 8787)] port: u16) -> Result<u8> {
         .code()
         .and_then(|code| u8::try_from(code).ok())
         .unwrap_or(1))
+}
+
+fn worker_build_path(workers: &Path) -> Result<std::ffi::OsString> {
+    let tools = workers.join(".tools");
+    let path = std::env::join_paths(std::iter::once(tools.join("bin")).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))?;
+    let worker_build = Command::new("worker-build")
+        .env("PATH", &path)
+        .arg("--version")
+        .output();
+    if !worker_build
+        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"0.9.0")
+    {
+        let installed = Command::new("cargo")
+            .current_dir(workers)
+            .args([
+                "install",
+                "worker-build",
+                "--version",
+                "=0.9.0",
+                "--locked",
+                "--root",
+            ])
+            .arg(&tools)
+            .status()?;
+        if !installed.success() {
+            return Err(Error::msg("Could not install worker-build 0.9.0."));
+        }
+    }
+
+    Ok(path)
 }
 
 struct Project {

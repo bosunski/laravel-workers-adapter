@@ -12,7 +12,9 @@ pub fn generate(public: &str, app: &str, pages: &str) -> Result<(), Box<dyn std:
     let public = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?).join(public);
     println!(
         "cargo::rerun-if-changed={}",
-        public.join("build/manifest.json").display()
+        vite::Vite::with_public_dir(&public)
+            .manifest_path()
+            .display()
     );
     let output = PathBuf::from(std::env::var("OUT_DIR")?).join("vite-tags.json");
     let version = write_tags(&public, app, pages, &output)?;
