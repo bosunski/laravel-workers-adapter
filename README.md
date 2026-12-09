@@ -426,7 +426,8 @@ when Rust must choose the next statement while the transaction is open.
 
 ### Durable Objects with HTTP and RPC
 
-Enable `do-database` and add a `wasm-bindgen = "0.2"` Worker dependency.
+For a new Worker, pass `do-database` in the setup feature list. For a manually
+configured Worker, enable `do-database` and add `wasm-bindgen = "0.2"`.
 The macro connects each class to Laravel and generates the typed HTTP and
 RPC client.
 

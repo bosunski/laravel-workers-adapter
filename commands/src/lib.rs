@@ -412,7 +412,10 @@ impl Project {
             .as_table()
             .cloned()
             .expect("Worker manifest is a table");
-        if features.iter().any(|feature| feature == "inertia-ssr") {
+        if features
+            .iter()
+            .any(|feature| matches!(feature.as_str(), "do-database" | "inertia-ssr"))
+        {
             dependencies
                 .entry("wasm-bindgen")
                 .or_insert_with(|| Value::String("0.2".into()));
