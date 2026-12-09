@@ -78,7 +78,8 @@ laravel workers:setup --name my-app
 | `workers/entry.rs` | Passes incoming requests to Laravel. |
 | `workers/rust-toolchain.toml` and `workers/.gitignore` | Pin Rust 1.99.0 and the Wasm target, and ignore local tools, secrets, and build output. |
 
-Setup registers the Wasm module in `src/lib.rs` and keeps generated files on reruns.
+Setup registers the Wasm module in `src/lib.rs`. On reruns, it creates missing
+Worker files and preserves existing ones, including your custom Wrangler bindings.
 
 The generated manifest keeps Laravel’s default view features unless the app disables
 them, omits the native allocator `mimalloc`, and selects Wasm-compatible Tokio
@@ -145,14 +146,6 @@ curl -i http://localhost:8787/health
 
 Expect HTTP 200 and your usual route response. If you run Laravel commands
 through Cargo, use `cargo run -- workers:dev` from the app root.
-
-### Upgrade from Laravel 0.2
-
-Upgrade the native app to Laravel 0.3.0 and update its adapter dependency.
-For an existing Worker, update both the adapter revision and the Laravel fork
-revision in `workers/Cargo.toml`, then rerun `laravel workers:dev` to refresh
-the Worker lockfile. Setup keeps existing manifests. Apps staying on Laravel
-0.2.0 can use [adapter v0.1.0](https://github.com/bosunski/laravel-workers-adapter/releases/tag/v0.1.0).
 
 ### Next steps
 
