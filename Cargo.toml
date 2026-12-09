@@ -1,19 +1,24 @@
+[workspace]
+members = ["commands"]
+exclude = ["tests/fixtures"]
+resolver = "3"
+
 [package]
 name = "laravel-workers"
 description = "Run Laravel Rust applications on Cloudflare Workers"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 repository = "https://github.com/bosunski/laravel-workers-adapter"
 publish = false
 
 [package.metadata.workers]
-framework-tag = "workers-v0.3.0.1"
+framework-tag = "workers-v0.3.0.2"
 
 [features]
-commands = ["dep:laravel-native", "dep:toml", "dep:serde_json"]
+commands = ["dep:laravel-workers-commands"]
 entrypoint-build = ["dep:serde_json"]
-inertia-ssr = ["dep:inertia", "dep:serde", "dep:serde-wasm-bindgen", "dep:serde_json", "dep:wasm-bindgen"]
+inertia-ssr = ["laravel-rust/inertia", "dep:inertia", "dep:serde", "dep:serde-wasm-bindgen", "dep:serde_json", "dep:wasm-bindgen"]
 vite = ["dep:minijinja", "dep:serde_json", "laravel-rust/minijinja"]
 vite-build = ["dep:laravel-vite-rust", "dep:serde_json"]
 d1-database = ["dep:serde", "dep:serde-wasm-bindgen", "dep:wasm-bindgen", "dep:js-sys", "laravel-rust/database-external-sqlite", "worker/d1"]
@@ -26,8 +31,7 @@ telemetry = ["dep:http-body", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep
 workflows = ["dep:serde", "dep:serde_json", "dep:serde-wasm-bindgen", "dep:wasm-bindgen"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-laravel-native = { package = "laravel-rust", version = "=0.3.0", default-features = false, optional = true }
-toml = { version = "1", optional = true }
+laravel-workers-commands = { path = "commands", optional = true }
 laravel-vite-rust = { version = "=0.1.1", optional = true }
 serde_json = { version = "1", optional = true }
 
@@ -43,8 +47,8 @@ opentelemetry-proto = { version = "0.33", default-features = false, features = [
 tracing = { version = "0.1", optional = true }
 tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"], optional = true }
-inertia = { package = "inertia-laravel-rust", version = "0.1.1", default-features = false, optional = true }
-laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "d7b6faf8bdab6d6f6dd4d6a47cee68b0b4c97012", default-features = false }
+inertia = { package = "inertia-laravel-rust", version = "0.1.2", default-features = false, optional = true }
+laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "4fda2a024ec7f4879f8297ffda93fb49168e3f8a", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
 serde-wasm-bindgen = { version = "0.6", optional = true }
 serde_json = { version = "1", optional = true }
