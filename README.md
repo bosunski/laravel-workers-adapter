@@ -78,7 +78,8 @@ laravel workers:setup --name my-app
 | `workers/entry.rs` | Passes incoming requests to Laravel. |
 | `workers/rust-toolchain.toml` and `workers/.gitignore` | Pin Rust 1.99.0 and the Wasm target, and ignore local tools, secrets, and build output. |
 
-Setup registers the Wasm module in `src/lib.rs` and keeps generated files on reruns.
+Setup registers the Wasm module in `src/lib.rs`. On reruns, it creates missing
+Worker files and preserves existing ones, including your custom Wrangler bindings.
 
 The generated manifest keeps Laravel’s default view features unless the app disables
 them, omits the native allocator `mimalloc`, and selects Wasm-compatible Tokio
@@ -145,42 +146,6 @@ curl -i http://localhost:8787/health
 
 Expect HTTP 200 and your usual route response. If you run Laravel commands
 through Cargo, use `cargo run -- workers:dev` from the app root.
-
-### Upgrade from Laravel 0.2
-
-This example upgrades a Laravel Rust 0.2.0 app from adapter v0.1.0 to v0.2.0.
-Its Worker maps the Laravel connection `d1` to a custom Wrangler binding named
-`CATALOG_DB`. The app tracks both Cargo lockfiles.
-
-1. In the app’s `Cargo.toml`, update `laravel-rust` to `=0.3.0` and the
-   `laravel-workers` Git tag to `v0.2.0`. Keep your existing features.
-2. In `workers/Cargo.toml`, update the two dependency revisions.
-
-   | Dependency | v0.1.0 revision | v0.2.0 revision |
-   | --- | --- | --- |
-   | `laravel-workers` | `9734d7a6` | `1508e25618d1a5b65ed52cb8cd8917ea2dd59c8e` |
-   | `laravel-rust` | `e12840b7` | `4fda2a024ec7f4879f8297ffda93fb49168e3f8a` |
-
-3. From the app root, run `cargo run -- workers:dev` and request a route that
-   uses D1. Cargo refreshes the app lockfile when it builds the command and
-   the Worker lockfile when Wrangler builds the Worker.
-
-After the upgrade, the route could still read the row saved through `CATALOG_DB`.
-The binding in `workers/wrangler.jsonc` and its mapping in `workers/entry.rs`
-carried over. Only the manifests and their lockfiles changed.
-
-```console
-$ git diff --name-only
-Cargo.lock
-Cargo.toml
-workers/Cargo.lock
-workers/Cargo.toml
-```
-
-Rerunning `workers:setup` keeps existing Worker files. To adopt the new Wasm
-size settings as well, merge the [release settings](#generate-the-worker-files)
-into `workers/Cargo.toml`. Apps staying on Laravel Rust 0.2.0 can use
-[adapter v0.1.0](https://github.com/bosunski/laravel-workers-adapter/releases/tag/v0.1.0).
 
 ### Next steps
 
