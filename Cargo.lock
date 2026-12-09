@@ -2638,7 +2638,7 @@ dependencies = [
  "inertia-laravel-rust",
  "js-sys",
  "laravel-rust 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=44b99c4736b57eb1e5ed9b9df07f5ed701d1313f)",
- "laravel-vite-rust",
+ "laravel-workers-build",
  "laravel-workers-commands",
  "minijinja",
  "opentelemetry",
@@ -2656,11 +2656,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-workers-build"
+version = "0.1.0"
+dependencies = [
+ "laravel-vite-rust",
+ "serde_json",
+]
+
+[[package]]
 name = "laravel-workers-commands"
 version = "0.1.0"
 dependencies = [
  "laravel-rust 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "laravel-workers-build",
+ "serde",
  "serde_json",
+ "serde_json_lenient",
  "syn 2.0.119",
  "toml",
 ]
@@ -3565,6 +3576,18 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_json_lenient"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e033097bf0d2b59a62b42c18ebbb797503839b26afdda2c4e1415cb6c813540"
+dependencies = [
+ "itoa",
+ "memchr",
+ "ryu",
+ "serde",
 ]
 
 [[package]]

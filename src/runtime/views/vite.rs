@@ -41,7 +41,7 @@ macro_rules! vite_views {
         $crate::vite::views(
             $app,
             ::laravel::embed!($views),
-            include_str!(concat!(env!("OUT_DIR"), "/vite-tags.json")),
+            include_str!(env!("LARAVEL_WORKERS_VITE_TAGS")),
         )
     };
 }

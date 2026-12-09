@@ -1,5 +1,5 @@
 [workspace]
-members = ["commands"]
+members = ["commands", "build-support"]
 exclude = ["tests/fixtures"]
 resolver = "3"
 
@@ -17,23 +17,22 @@ framework-tag = "workers-v0.3.0.3"
 
 [features]
 commands = ["dep:laravel-workers-commands"]
-entrypoint-build = ["dep:serde_json"]
+entrypoint-build = ["laravel-workers-build/entrypoint-build"]
 inertia-ssr = ["laravel-rust/inertia", "dep:inertia", "dep:serde", "dep:serde-wasm-bindgen", "dep:serde_json", "dep:wasm-bindgen"]
 vite = ["dep:minijinja", "dep:serde_json", "laravel-rust/minijinja"]
-vite-build = ["dep:laravel-vite-rust", "dep:serde_json"]
+vite-build = ["laravel-workers-build/vite-build"]
 d1-database = ["dep:serde", "dep:serde-wasm-bindgen", "dep:wasm-bindgen", "dep:js-sys", "laravel-rust/database-external-sqlite", "worker/d1"]
 do-database = ["dep:serde", "dep:serde-wasm-bindgen", "dep:wasm-bindgen", "laravel-rust/database-external-sqlite"]
 r2-storage = []
 email = []
 queues = ["worker/queue"]
-broadcasting = ["dep:serde", "dep:serde_json", "dep:wasm-bindgen"]
+broadcasting = ["laravel-workers-build/broadcasting", "dep:serde", "dep:serde_json", "dep:wasm-bindgen"]
 telemetry = ["dep:http-body", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-proto", "dep:tracing", "dep:tracing-opentelemetry", "dep:tracing-subscriber", "dep:serde_json", "laravel-rust/opentelemetry"]
-workflows = ["dep:serde", "dep:serde_json", "dep:serde-wasm-bindgen", "dep:wasm-bindgen"]
+workflows = ["laravel-workers-build/workflows", "dep:serde", "dep:serde_json", "dep:serde-wasm-bindgen", "dep:wasm-bindgen"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 laravel-workers-commands = { path = "commands", optional = true }
-laravel-vite-rust = { version = "=0.1.1", optional = true }
-serde_json = { version = "1", optional = true }
+laravel-workers-build = { path = "build-support", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 minijinja = { version = "2", optional = true }

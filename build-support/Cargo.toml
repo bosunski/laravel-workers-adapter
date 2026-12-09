@@ -1,0 +1,16 @@
+[package]
+name = "laravel-workers-build"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[features]
+entrypoint-build = ["dep:serde_json"]
+vite-build = ["dep:laravel-vite-rust", "dep:serde_json"]
+broadcasting = []
+workflows = []
+
+[dependencies]
+laravel-vite-rust = { version = "=0.1.1", optional = true }
+serde_json = { version = "1", optional = true }

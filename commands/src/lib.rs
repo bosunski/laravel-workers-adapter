@@ -1,3 +1,4 @@
+mod build;
 mod starter;
 
 use std::{
@@ -110,10 +111,10 @@ async fn setup(
 
     let mut config = json!({
         "name": name,
-        "main": "build/worker/shim.mjs",
+        "main": ".entry.mjs",
         "compatibility_date": "2026-12-02",
         "build": {
-            "command": "worker-build --release",
+            "command": "cd .. && cargo run --quiet -- workers:build",
             "cwd": ".",
             "watch_dir": ["../src", "Cargo.toml"],
         },
@@ -148,9 +149,6 @@ async fn setup(
             .as_array_mut()
             .expect("watch directories")
             .extend(["../resources", "../database", "../vite.config.ts"].map(|path| json!(path)));
-        config["build"]["command"] = json!(
-            "npm --prefix .. run build && npm --prefix .. run build -- --ssr --mode workers-ssr && worker-build --release"
-        );
     }
     if adapter_features.iter().any(|value| value == "d1-database") {
         config["d1_databases"] =
@@ -167,9 +165,8 @@ async fn setup(
     }
     let features = adapter_features;
     let workflows = features.iter().any(|feature| feature == "workflows");
-    let mut build_features = Vec::new();
-    let mut build_steps = String::new();
-    let mut ignore = String::from("/.dev.vars\n/.tools/\n/.wrangler/\n/build/\n/target/\n");
+    let mut ignore =
+        String::from("/.dev.vars\n/.tools/\n/.wrangler/\n/build/\n/target/\n/.entry.mjs\n");
     if workflows {
         let workflow_name = format!("{name}-workflows");
         if workflow_name.len() > 64 {
@@ -178,10 +175,6 @@ async fn setup(
             ));
         }
         config["workflows"] = json!([{ "binding": "LARAVEL_WORKFLOWS", "class_name": "LaravelWorkflow", "name": workflow_name }]);
-        config["main"] = json!(".entry.mjs");
-        build_features.extend(["entrypoint-build", "workflows"]);
-        build_steps.push_str("    laravel_workers::entrypoint_build::Entrypoint::new(\"./build/worker/shim.mjs\")\n        .registered_workflows()\n        .write(\".entry.mjs\")?;\n");
-        ignore.push_str("/.entry.mjs\n");
     }
 
     let ssr = features.iter().any(|feature| feature == "inertia-ssr");
@@ -192,32 +185,17 @@ async fn setup(
         .into_iter()
         .find(|entry| root.join(entry).is_file());
     let vite = features.iter().any(|feature| feature == "vite");
-    if ssr
-        && vite
-        && let Some(entry) = vite_entry
-    {
-        build_features.push("vite-build");
-        build_steps.push_str(&format!("    laravel_workers::vite_build::generate(\"../public\", {entry:?}, \"resources/js/pages/\")?;\n"));
-    }
+    let views = ssr && vite && vite_entry.is_some();
     let entry_source = if custom {
         "#[path = \"../workers/entry.rs\"]\nmod workers_entry;"
-    } else if vite && !build_features.contains(&"vite-build") {
+    } else if vite && !views {
         "laravel_workers::worker_entry!(crate::configure(), views = false);"
     } else {
         "laravel_workers::worker_entry!(crate::configure());"
     };
-    let build_script = format!(
-        "fn main() -> Result<(), Box<dyn std::error::Error>> {{\n{build_steps}    Ok(())\n}}\n"
-    );
-    if !build_features.is_empty() {
-        config["build"]["watch_dir"]
-            .as_array_mut()
-            .expect("watch directories")
-            .push(json!("build.rs"));
-    }
     let config = format!("{}\n", serde_json::to_string_pretty(&config)?);
-    let manifest = project.worker_manifest(&features, &build_features)?;
-    let mut files = vec![
+    let manifest = project.worker_manifest(&features)?;
+    let files = [
         ("workers/Cargo.toml", manifest.as_str()),
         ("workers/wrangler.jsonc", config.as_str()),
         ("workers/.gitignore", ignore.as_str()),
@@ -226,35 +204,6 @@ async fn setup(
             include_str!("../../rust-toolchain.toml"),
         ),
     ];
-    if !build_features.is_empty() {
-        let manifest_path = root.join("workers/Cargo.toml");
-        if manifest_path.exists() && !root.join("workers/build.rs").exists() {
-            let existing = fs::read_to_string(manifest_path)?.parse::<Table>()?;
-            let enabled = existing
-                .get("build-dependencies")
-                .and_then(|dependencies| dependencies.get("laravel-workers"))
-                .and_then(|adapter| adapter.get("features"))
-                .and_then(Value::as_array);
-            let missing: Vec<_> = build_features
-                .iter()
-                .copied()
-                .filter(|feature| {
-                    !enabled.is_some_and(|features| {
-                        features
-                            .iter()
-                            .any(|value| value.as_str() == Some(*feature))
-                    })
-                })
-                .collect();
-            if !missing.is_empty() {
-                return Err(Error::msg(format!(
-                    "To generate workers/build.rs with your existing workers/Cargo.toml, enable {} on the laravel-workers build dependency.",
-                    missing.join(", ")
-                )));
-            }
-        }
-        files.push(("workers/build.rs", build_script.as_str()));
-    }
     if !dry_run {
         fs::create_dir_all(root.join("workers"))?;
     }
@@ -411,7 +360,7 @@ impl Project {
         })
     }
 
-    fn worker_manifest(&self, features: &[String], build_features: &[&str]) -> Result<String> {
+    fn worker_manifest(&self, features: &[String]) -> Result<String> {
         let mut dependencies = self.dependencies.clone();
         let laravel = framework_dependency(dependencies.remove("laravel-rust").as_ref())?;
         dependencies.retain(|name, dependency| {
@@ -462,14 +411,6 @@ impl Project {
             dependencies
                 .entry("wasm-bindgen")
                 .or_insert_with(|| Value::String("0.2".into()));
-        }
-        if !build_features.is_empty() {
-            let mut adapter = dependencies["laravel-workers"].clone();
-            adapter["features"] = toml::Value::try_from(build_features)?;
-            manifest.insert(
-                "build-dependencies".into(),
-                Value::Table(Table::from_iter([("laravel-workers".into(), adapter)])),
-            );
         }
         manifest.insert("dependencies".into(), Value::Table(dependencies));
         Ok(toml::to_string_pretty(&manifest)?)
@@ -577,9 +518,7 @@ mod tests {
             adapter_rev: "test-revision".into(),
             dependencies: app_dependencies.parse()?,
         };
-        Ok(project
-            .worker_manifest(&["inertia-ssr".into()], &[])?
-            .parse()?)
+        Ok(project.worker_manifest(&["inertia-ssr".into()])?.parse()?)
     }
 
     #[test]

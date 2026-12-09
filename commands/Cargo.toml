@@ -10,3 +10,6 @@ laravel-rust = { version = "=0.3.0", default-features = false }
 serde_json = "1"
 syn = { version = "2", features = ["full"] }
 toml = "1"
+laravel-workers-build = { path = "../build-support", features = ["entrypoint-build", "workflows", "vite-build"] }
+serde = { version = "1", features = ["derive"] }
+serde_json_lenient = "0.2"
