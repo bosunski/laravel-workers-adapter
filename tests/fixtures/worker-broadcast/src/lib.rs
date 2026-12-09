@@ -1,7 +1,7 @@
 use laravel::http::{Request, Response};
 use laravel::queue::Queueable;
 use laravel::workflow::{Run, StepOptions, workflow};
-use worker::{Context, Env, HttpRequest, event};
+use worker::Env;
 
 #[derive(Queueable)]
 struct Followup {
@@ -64,18 +64,15 @@ async fn publish(request: Request) -> laravel::Result<&'static str> {
     Ok("published")
 }
 
-#[event(fetch)]
-async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<worker::Response> {
-    let origin = laravel_workers::starter::request_origin(&request)?;
-    let app = laravel::Application::configure().with_routing(|routes, _| {
+laravel_workers::worker_entry!(configure());
+
+fn configure() -> laravel::foundation::ApplicationBuilder {
+    laravel::Application::configure().with_routing(|routes, _| {
         routes.routes(|router| {
             router.post("/followup", start_followup);
             router.get("/join", subscribe);
             router.post("/emit/others", publish);
             router.post("/emit/all", publish);
         });
-    });
-    let app = laravel_workers::starter::configure(app, &env, &origin)?;
-    let app = laravel_workers::WorkerBindings::new(app, &env).finish();
-    laravel_workers::fetch(app, request, env).await?.try_into()
+    })
 }
