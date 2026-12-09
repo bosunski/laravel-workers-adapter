@@ -58,7 +58,7 @@ laravel workers:doctor
 laravel workers:setup --name my-app --dry-run
 ```
 
-On a fresh app, doctor reports both files as `missing`. The preview lists
+On a fresh app, doctor reports the entry and Wrangler config as `missing`. The preview lists
 what setup will create or keep.
 
 ```sh
@@ -69,11 +69,22 @@ laravel workers:setup --name my-app
 | --- | --- |
 | `workers/Cargo.toml` | Dependencies and release settings for the Wasm build. |
 | `workers/wrangler.jsonc` | Worker name, assets, and Cloudflare bindings. |
-| `workers/entry.rs` | Passes incoming requests to Laravel. |
 | `workers/rust-toolchain.toml` and `workers/.gitignore` | Pin Rust 1.99.0 and the Wasm target, and ignore local tools, secrets, and build output. |
 
-Setup registers the Wasm module in `src/lib.rs`. On reruns, it creates missing
+Setup registers the default fetch handler directly in `src/lib.rs`. On reruns, it creates missing
 Worker files and preserves existing ones, including your custom Wrangler bindings.
+
+For a custom fetch handler, create `workers/entry.rs` and replace the default
+macro invocation in `src/lib.rs` with its module declaration:
+
+```rust
+#[cfg(target_arch = "wasm32")]
+#[path = "../workers/entry.rs"]
+mod workers_entry;
+```
+
+Add `entry.rs` to Wrangler’s `build.watch_dir` for local rebuilds. If the file
+already exists on first setup, setup registers and watches it automatically.
 
 The generated manifest keeps Laravel’s default view features unless the app disables
 them, omits the native allocator `mimalloc`, and selects Wasm-compatible Tokio
@@ -112,7 +123,7 @@ builds, the relevant files are:
 ```text
 workers/
 ├── Cargo.toml
-├── entry.rs
+├── database -> ../database
 ├── build.rs
 ├── wrangler.jsonc
 ├── rust-toolchain.toml
@@ -261,10 +272,11 @@ revision under `[build-dependencies]` with `vite-build` enabled. In
 laravel_workers::vite_build::starter()?;
 ```
 
-The generated `workers/entry.rs` exports the fetch handler and embeds the
+The Wasm-only entry in `src/lib.rs` exports the fetch handler and embeds the
 starter’s views and Vite tags:
 
 ```rust
+#[cfg(target_arch = "wasm32")]
 laravel_workers::worker_entry!(crate::configure());
 ```
 

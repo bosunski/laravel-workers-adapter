@@ -20,6 +20,52 @@ impl ServiceProvider for WorkersCommands {
     }
 }
 
+const CUSTOM_ENTRY: &str = "../workers/entry.rs";
+
+#[derive(PartialEq, Eq)]
+enum Entry {
+    Default,
+    Custom,
+    Missing,
+}
+
+fn custom_entry_path(attr: &syn::Attribute) -> bool {
+    if !attr.path().is_ident("path") {
+        return false;
+    }
+    let Ok(value) = attr.meta.require_name_value() else {
+        return false;
+    };
+    let syn::Expr::Lit(literal) = &value.value else {
+        return false;
+    };
+    matches!(&literal.lit, syn::Lit::Str(path) if path.value() == CUSTOM_ENTRY)
+}
+
+fn library_entry(source: &str) -> Result<Entry> {
+    let file = syn::parse_file(source)
+        .map_err(|error| Error::msg(format!("Invalid src/lib.rs: {error}")))?;
+    for item in file.items {
+        match item {
+            syn::Item::Macro(item)
+                if item
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "worker_entry") =>
+            {
+                return Ok(Entry::Default);
+            }
+            syn::Item::Mod(module) if module.attrs.iter().any(custom_entry_path) => {
+                return Ok(Entry::Custom);
+            }
+            _ => {}
+        }
+    }
+    Ok(Entry::Missing)
+}
+
 #[laravel::console::command("workers:doctor")]
 async fn doctor(console: &mut Console) -> Result<()> {
     let root = &laravel::config().app.base_path;
@@ -30,7 +76,11 @@ async fn doctor(console: &mut Console) -> Result<()> {
     ));
     console.line(format!(
         "Worker entry: {}",
-        status(root.join("workers/entry.rs"))
+        match library_entry(&fs::read_to_string(root.join("src/lib.rs"))?)? {
+            Entry::Default => "present (src/lib.rs)",
+            Entry::Custom => status(root.join("workers/entry.rs")),
+            Entry::Missing => "missing",
+        }
     ));
     console.line(format!(
         "Wrangler config: {}",
@@ -65,9 +115,23 @@ async fn setup(
         "build": {
             "command": "worker-build --release",
             "cwd": ".",
-            "watch_dir": ["../src", "entry.rs", "Cargo.toml"],
+            "watch_dir": ["../src", "Cargo.toml"],
         },
     });
+    let lib = root.join("src/lib.rs");
+    let registered = library_entry(&fs::read_to_string(&lib)?)?;
+    let custom = root.join("workers/entry.rs").is_file();
+    if registered == Entry::Custom && !custom {
+        return Err(Error::msg(
+            "src/lib.rs references a missing workers/entry.rs. Restore the custom handler or remove its module declaration to use the default entry.",
+        ));
+    }
+    if custom && registered != Entry::Default {
+        config["build"]["watch_dir"]
+            .as_array_mut()
+            .expect("watch directories")
+            .push(json!("entry.rs"));
+    }
     if root.join("public").is_dir() {
         config["assets"] = json!({ "directory": "../public" });
     }
@@ -135,10 +199,12 @@ async fn setup(
         build_features.push("vite-build");
         build_steps.push_str(&format!("    laravel_workers::vite_build::generate(\"../public\", {entry:?}, \"resources/js/pages/\")?;\n"));
     }
-    let entry_source = if vite && !build_features.contains(&"vite-build") {
-        "laravel_workers::worker_entry!(crate::configure(), views = false);\n"
+    let entry_source = if custom {
+        "#[path = \"../workers/entry.rs\"]\nmod workers_entry;"
+    } else if vite && !build_features.contains(&"vite-build") {
+        "laravel_workers::worker_entry!(crate::configure(), views = false);"
     } else {
-        "laravel_workers::worker_entry!(crate::configure());\n"
+        "laravel_workers::worker_entry!(crate::configure());"
     };
     let build_script = format!(
         "fn main() -> Result<(), Box<dyn std::error::Error>> {{\n{build_steps}    Ok(())\n}}\n"
@@ -154,7 +220,6 @@ async fn setup(
     let mut files = vec![
         ("workers/Cargo.toml", manifest.as_str()),
         ("workers/wrangler.jsonc", config.as_str()),
-        ("workers/entry.rs", entry_source),
         ("workers/.gitignore", ignore.as_str()),
         (
             "workers/rust-toolchain.toml",
@@ -190,10 +255,6 @@ async fn setup(
         }
         files.push(("workers/build.rs", build_script.as_str()));
     }
-    let entry =
-        "#[cfg(target_arch = \"wasm32\")]\n#[path = \"../workers/entry.rs\"]\nmod workers_entry;";
-    let lib = root.join("src/lib.rs");
-    let source = fs::read_to_string(&lib)?;
     if !dry_run {
         fs::create_dir_all(root.join("workers"))?;
     }
@@ -212,13 +273,13 @@ async fn setup(
             console.line(format!("Created {relative}"));
         }
     }
-    if !source.contains("mod workers_entry;") {
+    if registered == Entry::Missing {
         if dry_run {
-            console.line("Register workers/entry.rs in src/lib.rs");
+            console.line("Register Worker entry in src/lib.rs");
         } else {
             let mut file = OpenOptions::new().append(true).open(lib)?;
-            writeln!(file, "\n{entry}")?;
-            console.line("Registered workers/entry.rs in src/lib.rs");
+            writeln!(file, "\n#[cfg(target_arch = \"wasm32\")]\n{entry_source}")?;
+            console.line("Registered Worker entry in src/lib.rs");
         }
     }
 
@@ -494,6 +555,20 @@ fn create_file(path: &Path, contents: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_registered_entries_without_matching_comments() -> Result<()> {
+        assert!(library_entry("// laravel_workers::worker_entry!(app());")? == Entry::Missing);
+        assert!(
+            library_entry("laravel_workers::worker_entry!(app(), views = false);")?
+                == Entry::Default
+        );
+        assert!(
+            library_entry(r#"#[path = "../workers/entry.rs"] mod custom_handler;"#)?
+                == Entry::Custom
+        );
+        Ok(())
+    }
 
     fn manifest(app_dependencies: &str) -> Result<Table> {
         let project = Project {

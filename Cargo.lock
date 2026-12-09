@@ -2661,6 +2661,7 @@ version = "0.1.0"
 dependencies = [
  "laravel-rust 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde_json",
+ "syn 2.0.119",
  "toml",
 ]
 
