@@ -7,6 +7,9 @@
 `laravel-workers` runs an existing Laravel Rust app on Cloudflare Workers.
 Incoming requests go through your app's Laravel router.
 
+For what carries over to a native server and how we maintain the framework
+fork, see the [compatibility tenets](COMPATIBILITY.md).
+
 ## Add Workers to an existing app
 
 You need a Laravel Rust 0.3.0 app from crates.io that already runs natively,

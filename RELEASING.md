@@ -24,6 +24,12 @@ The check builds for Wasm and starts with empty local Workers storage. It covers
 Laravel HTTP routing, D1 rollback and migrations, Durable Object SQLite, and
 Workflows.
 
+For a framework upgrade, also verify the [compatibility tenets](COMPATIBILITY.md#what-counts-as-compatible).
+Record the official starter revision and results on native PostgreSQL and local
+D1. List any third-party packages exercised, their versions, and gaps in coverage.
+Include the upstream Laravel version, tested fork SHA, and adapter tag in the
+release notes.
+
 ## Publish the adapter
 
 Set the adapter version in `Cargo.toml`, sync `Cargo.lock`, and update the
