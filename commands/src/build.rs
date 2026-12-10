@@ -74,19 +74,25 @@ fn run(command: &mut Command) -> Result<()> {
 #[laravel::console::command("workers:build")]
 async fn build() -> Result<()> {
     let root = &laravel::config().app.base_path;
-    let workers = root.join("workers");
+    let output_dir = root.join("target/workers");
     let config: Config =
-        serde_json_lenient::from_str(&fs::read_to_string(workers.join("wrangler.jsonc"))?)?;
+        serde_json_lenient::from_str(&fs::read_to_string(root.join("wrangler.jsonc"))?)?;
     let source = config.entry()?;
     let mut worker_build = Command::new("worker-build");
     worker_build
-        .current_dir(&workers)
-        .env("PATH", super::worker_build_path(&workers)?)
-        .arg("--release");
+        .current_dir(root)
+        .env("PATH", super::worker_build_path(&output_dir)?)
+        .env("CARGO_PROFILE_RELEASE_LTO", "true")
+        .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1")
+        .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "z")
+        .env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
+        .args(["--release", "--out-dir", "target/workers/build"]);
 
-    let manifest: toml::Table = fs::read_to_string(workers.join("Cargo.toml"))?.parse()?;
+    let manifest: toml::Table = fs::read_to_string(root.join("Cargo.toml"))?.parse()?;
     let features = manifest
-        .get("dependencies")
+        .get("target")
+        .and_then(|targets| targets.get(super::manifest::WASM))
+        .and_then(|wasm| wasm.get("dependencies"))
         .and_then(|deps| deps.get("laravel-workers"))
         .and_then(|dep| dep.get("features"))
         .and_then(toml::Value::as_array);
@@ -110,8 +116,8 @@ async fn build() -> Result<()> {
                 "workers-ssr",
             ]))?;
         }
-        let output = workers.join(".ssr/vite-tags.json");
-        fs::create_dir_all(workers.join(".ssr"))?;
+        let output = output_dir.join("ssr/vite-tags.json");
+        fs::create_dir_all(output_dir.join("ssr"))?;
         let version = vite::write_tags(&root.join("public"), entry, "resources/js/pages/", &output)
             .map_err(|error| Error::msg(error.to_string()))?;
         worker_build
@@ -119,7 +125,7 @@ async fn build() -> Result<()> {
             .env("VITE_ASSET_VERSION", version);
     }
     run(&mut worker_build)?;
-    let entry_path = workers.join(".entry.mjs");
+    let entry_path = output_dir.join("entry.mjs");
     if fs::read_to_string(&entry_path).ok().as_deref() != Some(&source) {
         fs::write(entry_path, source)?;
     }

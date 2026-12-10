@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 /// Generate embedded Vite tags for the official Inertia starter's layout.
 pub fn starter() -> Result<(), Box<dyn std::error::Error>> {
-    generate("../public", "resources/js/app.tsx", "resources/js/pages/")
+    generate("public", "resources/js/app.tsx", "resources/js/pages/")
 }
 
 /// Generate embedded tags for an application entry and its page entries.

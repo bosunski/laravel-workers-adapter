@@ -85,18 +85,3 @@ pub fn configure(root: &Path, rev: &str, dry_run: bool, console: &mut Console) -
     }
     Ok(())
 }
-
-pub fn link_database(root: &Path, dry_run: bool, console: &mut Console) -> Result<()> {
-    let link = root.join("workers/database");
-    if link.is_dir() {
-        return Ok(());
-    }
-    console.line("Link workers/database to the application database directory");
-    if !dry_run {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("../database", link)?;
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_dir("../database", link)?;
-    }
-    Ok(())
-}

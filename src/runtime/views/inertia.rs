@@ -56,7 +56,7 @@ async fn render(render_page: RenderPage, page: &Page) -> Result<RenderedPage, &'
 #[macro_export]
 macro_rules! inertia_ssr {
     ($config:expr) => {
-        $crate::inertia_ssr!($config, "/.ssr/render.mjs")
+        $crate::inertia_ssr!($config, "/target/workers/ssr/render.mjs")
     };
     ($config:expr, $module:literal) => {{
         use ::wasm_bindgen::prelude::*;

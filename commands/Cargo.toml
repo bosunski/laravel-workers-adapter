@@ -13,3 +13,4 @@ toml = "1"
 laravel-workers-build = { path = "../build-support", features = ["entrypoint-build", "workflows", "vite-build"] }
 serde = { version = "1", features = ["derive"] }
 serde_json_lenient = "0.2"
+toml_edit = "0.25"

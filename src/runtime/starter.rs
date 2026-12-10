@@ -91,7 +91,7 @@ pub async fn serve(
     response.try_into()
 }
 
-/// Export the fetch handler, embedding `../resources/views` when Vite is enabled.
+/// Export the fetch handler, embedding `resources/views` when Vite is enabled.
 /// Use `views = "path"` for a custom directory or `views = false` to skip embedding.
 #[macro_export]
 macro_rules! worker_entry {
@@ -121,7 +121,7 @@ macro_rules! worker_entry {
 #[macro_export]
 macro_rules! __worker_default_entry {
     ($app:expr) => {
-        $crate::worker_entry!($app, views = "../resources/views");
+        $crate::worker_entry!($app, views = "resources/views");
     };
 }
 

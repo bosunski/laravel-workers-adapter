@@ -28,7 +28,7 @@ export function workersInertia(mode, framework = 'react') {
                         resolve: { conditions: ['workerd', 'worker', 'module', 'browser', 'production'] },
                     },
                     build: {
-                        outDir: 'workers/.ssr',
+                        outDir: 'target/workers/ssr',
                         ssrManifest: false,
                         rollupOptions: { output: { entryFileNames: 'render.mjs', codeSplitting: false } },
                     },
