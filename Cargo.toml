@@ -6,7 +6,7 @@ resolver = "3"
 [package]
 name = "laravel-workers"
 description = "Run Laravel Rust applications on Cloudflare Workers"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 repository = "https://github.com/bosunski/laravel-workers-adapter"
