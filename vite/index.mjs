@@ -8,17 +8,17 @@ const renderers = {
 
 /**
  * Use the normal Inertia plugin in native builds and a Wasm-callable renderer in Workers builds.
- * @param {string} mode
+ * @param {string} [mode]
  * @param {keyof typeof renderers} framework
  * @returns {import('vite').PluginOption}
  */
 export function workersInertia(mode, framework = 'react') {
-    if (mode !== 'workers-ssr') {
+    if (mode !== undefined && mode !== 'workers-ssr') {
         return inertia();
     }
 
     const renderer = renderers[framework];
-    return [
+    const plugins = [
         {
             name: 'laravel-workers:ssr',
             config() {
@@ -28,7 +28,7 @@ export function workersInertia(mode, framework = 'react') {
                         resolve: { conditions: ['workerd', 'worker', 'module', 'browser', 'production'] },
                     },
                     build: {
-                        outDir: 'workers/.ssr',
+                        outDir: 'target/workers/ssr',
                         ssrManifest: false,
                         rollupOptions: { output: { entryFileNames: 'render.mjs', codeSplitting: false } },
                     },
@@ -50,5 +50,14 @@ export function workersInertia(mode, framework = 'react') {
                 `,
             },
         }),
+    ];
+
+    if (mode === 'workers-ssr') {
+        return plugins;
+    }
+
+    return [
+        { ...inertia(), apply: (_, env) => env.mode !== 'workers-ssr' },
+        ...plugins.map(plugin => ({ ...plugin, apply: (_, env) => env.mode === 'workers-ssr' })),
     ];
 }

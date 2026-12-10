@@ -1,3 +1,7 @@
+mod build;
+mod manifest;
+mod starter;
+
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -8,6 +12,7 @@ use std::{
 use laravel::{Error, Result, console::Console, container::Registrar, foundation::ServiceProvider};
 use serde_json::json;
 use toml::{Table, Value};
+use toml_edit::DocumentMut;
 
 /// Adds the native console commands for setting up and running an existing app on Workers.
 pub struct WorkersCommands;
@@ -16,6 +21,52 @@ impl ServiceProvider for WorkersCommands {
     fn register(&self, app: &mut Registrar) {
         app.discover(env!("CARGO_CRATE_NAME"));
     }
+}
+
+const CUSTOM_ENTRY: &str = "../workers/entry.rs";
+
+#[derive(PartialEq, Eq)]
+enum Entry {
+    Default,
+    Custom,
+    Missing,
+}
+
+fn custom_entry_path(attr: &syn::Attribute) -> bool {
+    if !attr.path().is_ident("path") {
+        return false;
+    }
+    let Ok(value) = attr.meta.require_name_value() else {
+        return false;
+    };
+    let syn::Expr::Lit(literal) = &value.value else {
+        return false;
+    };
+    matches!(&literal.lit, syn::Lit::Str(path) if path.value() == CUSTOM_ENTRY)
+}
+
+fn library_entry(source: &str) -> Result<Entry> {
+    let file = syn::parse_file(source)
+        .map_err(|error| Error::msg(format!("Invalid src/lib.rs: {error}")))?;
+    for item in file.items {
+        match item {
+            syn::Item::Macro(item)
+                if item
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "worker_entry") =>
+            {
+                return Ok(Entry::Default);
+            }
+            syn::Item::Mod(module) if module.attrs.iter().any(custom_entry_path) => {
+                return Ok(Entry::Custom);
+            }
+            _ => {}
+        }
+    }
+    Ok(Entry::Missing)
 }
 
 #[laravel::console::command("workers:doctor")]
@@ -28,11 +79,15 @@ async fn doctor(console: &mut Console) -> Result<()> {
     ));
     console.line(format!(
         "Worker entry: {}",
-        status(root.join("workers/entry.rs"))
+        match library_entry(&fs::read_to_string(root.join("src/lib.rs"))?)? {
+            Entry::Default => "present (src/lib.rs)",
+            Entry::Custom => status(root.join("workers/entry.rs")),
+            Entry::Missing => "missing",
+        }
     ));
     console.line(format!(
         "Wrangler config: {}",
-        status(root.join("workers/wrangler.jsonc"))
+        status(root.join("wrangler.jsonc"))
     ));
     Ok(())
 }
@@ -58,39 +113,134 @@ async fn setup(
 
     let mut config = json!({
         "name": name,
-        "main": "build/worker/shim.mjs",
+        "main": "target/workers/entry.mjs",
         "compatibility_date": "2026-12-02",
         "build": {
-            "command": "worker-build --release",
+            "command": "cargo run --quiet -- workers:build",
             "cwd": ".",
-            "watch_dir": ["../src", "entry.rs", "Cargo.toml"],
+            "watch_dir": ["src", "Cargo.toml"],
         },
     });
-    if root.join("public").is_dir() {
-        config["assets"] = json!({ "directory": "../public" });
+    let lib = root.join("src/lib.rs");
+    let registered = library_entry(&fs::read_to_string(&lib)?)?;
+    let custom = root.join("workers/entry.rs").is_file();
+    if registered == Entry::Custom && !custom {
+        return Err(Error::msg(
+            "src/lib.rs references a missing workers/entry.rs. Restore the custom handler or remove its module declaration to use the default entry.",
+        ));
     }
+    if custom && registered != Entry::Default {
+        config["build"]["watch_dir"]
+            .as_array_mut()
+            .expect("watch directories")
+            .push(json!("workers/entry.rs"));
+    }
+    if root.join("public").is_dir() {
+        config["assets"] = json!({ "directory": "public" });
+    }
+    if root.join("workers/Cargo.toml").exists() {
+        return Err(Error::msg(
+            "Found a separate workers/Cargo.toml. Move its custom bindings and dependencies to the application root before running setup.",
+        ));
+    }
+    let official = starter::detected(root);
+    let mut adapter_features = adapter_features;
+    if official {
+        for feature in ["vite", "inertia-ssr", "d1-database"] {
+            if !adapter_features.iter().any(|value| value == feature) {
+                adapter_features.push(feature.into());
+            }
+        }
+        config["build"]["watch_dir"]
+            .as_array_mut()
+            .expect("watch directories")
+            .extend(["resources", "database", "vite.config.ts"].map(|path| json!(path)));
+    }
+    if adapter_features.iter().any(|value| value == "d1-database") {
+        config["d1_databases"] =
+            json!([{ "binding": "DB", "database_name": format!("{name}-db") }]);
+    }
+    let broadcasting = adapter_features
+        .iter()
+        .any(|feature| feature == "broadcasting");
+    if broadcasting {
+        config["durable_objects"] =
+            json!({ "bindings": [{ "name": "LIVE", "class_name": "LaravelBroadcastChannel" }] });
+        config["migrations"] =
+            json!([{ "tag": "v1", "new_sqlite_classes": ["LaravelBroadcastChannel"] }]);
+    }
+    let features = adapter_features;
+    let workflows = features.iter().any(|feature| feature == "workflows");
+    if workflows {
+        let workflow_name = format!("{name}-workflows");
+        if workflow_name.len() > 64 {
+            return Err(Error::msg(
+                "Choose a shorter Worker name so its Workflow name fits 64 characters.",
+            ));
+        }
+        config["workflows"] = json!([{ "binding": "LARAVEL_WORKFLOWS", "class_name": "LaravelWorkflow", "name": workflow_name }]);
+    }
+
+    let ssr = features.iter().any(|feature| feature == "inertia-ssr");
+    let vite_entry = ["resources/js/app.tsx", "resources/js/app.ts"]
+        .into_iter()
+        .find(|entry| root.join(entry).is_file());
+    let vite = features.iter().any(|feature| feature == "vite");
+    let views = ssr && vite && vite_entry.is_some();
+    let entry_source = if custom {
+        "#[path = \"../workers/entry.rs\"]\nmod workers_entry;"
+    } else if vite && !views {
+        "laravel_workers::worker_entry!(crate::configure(), views = false);"
+    } else {
+        "laravel_workers::worker_entry!(crate::configure());"
+    };
     let config = format!("{}\n", serde_json::to_string_pretty(&config)?);
-    let manifest = project.worker_manifest(&adapter_features)?;
+    let manifest_path = root.join("Cargo.toml");
+    let original = fs::read_to_string(&manifest_path)?;
+    let mut manifest = original.parse::<DocumentMut>()?;
+    manifest::configure(&mut manifest, &features)?;
+    let updated = manifest.to_string();
+    let ignore_path = root.join(".gitignore");
+    let mut ignore = match fs::read_to_string(&ignore_path) {
+        Ok(source) => source,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let original_ignore = ignore.len();
+    for pattern in ["/.dev.vars", "/.wrangler/", "/target/"] {
+        if !ignore
+            .lines()
+            .any(|line| line.trim_end_matches('/') == pattern.trim_end_matches('/'))
+        {
+            if !ignore.is_empty() && !ignore.ends_with('\n') {
+                ignore.push('\n');
+            }
+            ignore.push_str(pattern);
+            ignore.push('\n');
+        }
+    }
+    if official {
+        starter::configure(root, &project.adapter_rev, dry_run, console)?;
+    }
+    if updated != original {
+        console.line("Configure native and Wasm targets in Cargo.toml");
+        if !dry_run {
+            fs::write(manifest_path, updated)?;
+        }
+    }
+    if ignore.len() != original_ignore {
+        console.line("Ignore Worker output and local secrets in .gitignore");
+        if !dry_run {
+            fs::write(ignore_path, ignore)?;
+        }
+    }
     let files = [
-        ("workers/Cargo.toml", manifest.as_str()),
-        ("workers/wrangler.jsonc", config.as_str()),
-        ("workers/entry.rs", include_str!("entry.rs.txt")),
+        ("wrangler.jsonc", config.as_str()),
         (
-            "workers/.gitignore",
-            "/.dev.vars\n/.tools/\n/.wrangler/\n/build/\n/target/\n",
-        ),
-        (
-            "workers/rust-toolchain.toml",
+            "rust-toolchain.toml",
             include_str!("../../rust-toolchain.toml"),
         ),
     ];
-    let entry =
-        "#[cfg(target_arch = \"wasm32\")]\n#[path = \"../workers/entry.rs\"]\nmod workers_entry;";
-    let lib = root.join("src/lib.rs");
-    let source = fs::read_to_string(&lib)?;
-    if !dry_run {
-        fs::create_dir_all(root.join("workers"))?;
-    }
     for (relative, contents) in files {
         let path = root.join(relative);
         if path.exists() {
@@ -102,13 +252,32 @@ async fn setup(
             console.line(format!("Created {relative}"));
         }
     }
-    if !source.contains("mod workers_entry;") {
+    if registered == Entry::Missing {
         if dry_run {
-            console.line("Register workers/entry.rs in src/lib.rs");
+            console.line("Register Worker entry in src/lib.rs");
         } else {
             let mut file = OpenOptions::new().append(true).open(lib)?;
-            writeln!(file, "\n{entry}")?;
-            console.line("Registered workers/entry.rs in src/lib.rs");
+            writeln!(file, "\n#[cfg(target_arch = \"wasm32\")]\n{entry_source}")?;
+            console.line("Registered Worker entry in src/lib.rs");
+        }
+    }
+
+    if !dry_run {
+        let status = Command::new("cargo")
+            .current_dir(root)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--filter-platform",
+                "wasm32-unknown-unknown",
+            ])
+            .stdout(std::process::Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(Error::msg(
+                "Cargo could not resolve the application's native and Wasm dependencies.",
+            ));
         }
     }
 
@@ -117,7 +286,7 @@ async fn setup(
 
 #[laravel::console::command("workers:dev")]
 async fn dev(#[arg(long, default_value_t = 8787)] port: u16) -> Result<u8> {
-    let workers = std::path::absolute(laravel::config().app.base_path.join("workers"))?;
+    let workers = std::path::absolute(&laravel::config().app.base_path)?;
     if !workers.join("wrangler.jsonc").is_file() {
         return Err(Error::msg("Run laravel workers:setup first."));
     }
@@ -135,34 +304,7 @@ async fn dev(#[arg(long, default_value_t = 8787)] port: u16) -> Result<u8> {
         writeln!(file, "APP_KEY={key}")?;
     }
 
-    let tools = workers.join(".tools");
-    let path = std::env::join_paths(std::iter::once(tools.join("bin")).chain(
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-    ))?;
-    let worker_build = Command::new("worker-build")
-        .env("PATH", &path)
-        .arg("--version")
-        .output();
-    if !worker_build
-        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"0.9.0")
-    {
-        let installed = Command::new("cargo")
-            .current_dir(&workers)
-            .args([
-                "install",
-                "worker-build",
-                "--version",
-                "=0.9.0",
-                "--locked",
-                "--root",
-            ])
-            .arg(&tools)
-            .status()?;
-        if !installed.success() {
-            return Err(Error::msg("Could not install worker-build 0.9.0."));
-        }
-    }
-
+    let path = worker_build_path(&workers.join("target/workers"))?;
     let status = Command::new("npx")
         .env("PATH", &path)
         .current_dir(&workers)
@@ -183,11 +325,43 @@ async fn dev(#[arg(long, default_value_t = 8787)] port: u16) -> Result<u8> {
         .unwrap_or(1))
 }
 
+fn worker_build_path(workers: &Path) -> Result<std::ffi::OsString> {
+    let tools = workers.join(".tools");
+    let path = std::env::join_paths(std::iter::once(tools.join("bin")).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))?;
+    let worker_build = Command::new("worker-build")
+        .env("PATH", &path)
+        .arg("--version")
+        .output();
+    if !worker_build
+        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"0.9.0")
+    {
+        fs::create_dir_all(workers)?;
+        let installed = Command::new("cargo")
+            .current_dir(workers)
+            .args([
+                "install",
+                "worker-build",
+                "--version",
+                "=0.9.0",
+                "--locked",
+                "--root",
+            ])
+            .arg(&tools)
+            .status()?;
+        if !installed.success() {
+            return Err(Error::msg("Could not install worker-build 0.9.0."));
+        }
+    }
+
+    Ok(path)
+}
+
 struct Project {
     name: String,
     framework_version: String,
     adapter_rev: String,
-    dependencies: Table,
 }
 
 impl Project {
@@ -226,133 +400,12 @@ impl Project {
             .ok_or_else(|| {
                 Error::msg("Install laravel-workers from its Git repository before running setup.")
             })?;
-        let mut dependencies = manifest
-            .get("dependencies")
-            .and_then(Value::as_table)
-            .cloned()
-            .unwrap_or_default();
-        dependencies.remove("laravel-workers");
         Ok(Self {
             name,
             framework_version: framework_version.into(),
             adapter_rev: adapter_rev.into(),
-            dependencies,
         })
     }
-
-    fn worker_manifest(&self, features: &[String]) -> Result<String> {
-        let mut dependencies = self.dependencies.clone();
-        let laravel = framework_dependency(dependencies.remove("laravel-rust").as_ref())?;
-        dependencies.retain(|name, dependency| {
-            let package = dependency
-                .get("package")
-                .and_then(Value::as_str)
-                .unwrap_or(name);
-            if package == "mimalloc" {
-                return false;
-            }
-            if package == "tokio" {
-                restrict_tokio_features(dependency);
-            }
-            true
-        });
-        dependencies.insert("laravel-rust".into(), Value::Table(laravel));
-        dependencies.insert(
-            "laravel-workers".into(),
-            toml::Value::try_from(json!({
-                "git": "https://github.com/bosunski/laravel-workers-adapter.git",
-                "rev": self.adapter_rev,
-                "features": features,
-            }))?,
-        );
-        dependencies.insert(
-            "worker".into(),
-            toml::Value::try_from(json!({ "version": "=0.9.0", "features": ["http"] }))?,
-        );
-        let manifest = toml::Value::try_from(json!({
-            "package": {
-                "name": format!("{}-worker", self.name),
-                "version": "0.1.0",
-                "edition": "2024",
-                "rust-version": "1.99",
-                "publish": false,
-                "metadata": { "wasm-pack": { "profile": { "release": {
-                    "wasm-opt": ["-Oz", "--strip-debug", "--strip-producers"]
-                } } } },
-            },
-            "lib": { "name": "app", "path": "../src/lib.rs", "crate-type": ["cdylib"] },
-            "profile": { "release": { "opt-level": "z", "lto": true, "codegen-units": 1, "strip": "debuginfo" } },
-        }))?;
-        let mut manifest = manifest
-            .as_table()
-            .cloned()
-            .expect("Worker manifest is a table");
-        manifest.insert("dependencies".into(), Value::Table(dependencies));
-        Ok(toml::to_string_pretty(&manifest)?)
-    }
-}
-
-fn framework_dependency(app: Option<&Value>) -> Result<Table> {
-    let adapter = include_str!("../../Cargo.toml").parse::<Table>()?;
-    let mut framework =
-        adapter["target"]["cfg(target_arch = \"wasm32\")"]["dependencies"]["laravel-rust"]
-            .as_table()
-            .expect("adapter pins the framework in a dependency table")
-            .clone();
-    let Some(app) = app else {
-        return Ok(framework);
-    };
-
-    framework["default-features"] = Value::Boolean(
-        app.get("default-features")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-    );
-    if let Some(features) = app.get("features").and_then(Value::as_array) {
-        let portable = [
-            "default",
-            "database",
-            "database-external-sqlite",
-            "inertia",
-            "minijinja",
-            "opentelemetry",
-            "search",
-        ];
-        framework.insert(
-            "features".into(),
-            Value::Array(
-                features
-                    .iter()
-                    .filter(|value| {
-                        value
-                            .as_str()
-                            .is_some_and(|feature| portable.contains(&feature))
-                    })
-                    .cloned()
-                    .collect(),
-            ),
-        );
-    }
-    Ok(framework)
-}
-
-fn restrict_tokio_features(dependency: &mut Value) {
-    let Some(features) = dependency.get_mut("features").and_then(Value::as_array_mut) else {
-        return;
-    };
-    let supported = ["sync", "macros", "io-util", "rt", "time"];
-    let full = features.iter().any(|value| value.as_str() == Some("full"));
-    let runtime = features
-        .iter()
-        .any(|value| value.as_str() == Some("rt-multi-thread"));
-    *features = supported
-        .into_iter()
-        .filter(|feature| {
-            full || (*feature == "rt" && runtime)
-                || features.iter().any(|value| value.as_str() == Some(feature))
-        })
-        .map(|feature| Value::String(feature.into()))
-        .collect();
 }
 
 fn status(path: PathBuf) -> &'static str {
@@ -372,76 +425,16 @@ fn create_file(path: &Path, contents: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn manifest(app_dependencies: &str) -> Result<Table> {
-        let project = Project {
-            name: "example".into(),
-            framework_version: "0.3.0".into(),
-            adapter_rev: "test-revision".into(),
-            dependencies: app_dependencies.parse()?,
-        };
-        Ok(project.worker_manifest(&["inertia-ssr".into()])?.parse()?)
-    }
-
     #[test]
-    fn generates_a_worker_manifest_from_starter_dependencies() -> Result<()> {
-        let worker = manifest(
-            r#"
-            laravel-rust = { version = "0.3", features = ["database-sqlite", "redis", "sqs"] }
-            mimalloc = "0.1"
-            tokio = { version = "1", features = ["fs", "io-util", "macros"] }
-            serde = { version = "1", features = ["derive"] }
-        "#,
-        )?;
-        let deps = &worker["dependencies"];
-
-        assert!(deps.get("mimalloc").is_none());
-        assert_eq!(
-            deps["tokio"]["features"],
-            Value::try_from(["macros", "io-util"])?
+    fn recognizes_registered_entries_without_matching_comments() -> Result<()> {
+        assert!(library_entry("// laravel_workers::worker_entry!(app());")? == Entry::Missing);
+        assert!(
+            library_entry("laravel_workers::worker_entry!(app(), views = false);")?
+                == Entry::Default
         );
-        assert_eq!(deps["serde"]["features"], Value::try_from(["derive"])?);
-        assert_eq!(
-            deps["laravel-rust"]["default-features"].as_bool(),
-            Some(true)
-        );
-        assert_eq!(
-            deps["laravel-rust"]["features"].as_array().unwrap().len(),
-            0
-        );
-        assert_eq!(
-            worker["profile"]["release"]["strip"].as_str(),
-            Some("debuginfo")
-        );
-        assert_eq!(
-            worker["package"]["metadata"]["wasm-pack"]["profile"]["release"]["wasm-opt"],
-            Value::try_from(["-Oz", "--strip-debug", "--strip-producers"])?
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn preserves_explicit_view_features_and_restricts_renamed_dependencies() -> Result<()> {
-        let worker = manifest(
-            r#"
-            laravel-rust = { version = "0.3", default-features = false, features = ["minijinja", "inertia", "database-postgres"] }
-            allocator = { package = "mimalloc", version = "0.1" }
-            runtime = { package = "tokio", version = "1", features = ["full"] }
-        "#,
-        )?;
-        let deps = &worker["dependencies"];
-
-        assert!(deps.get("allocator").is_none());
-        assert_eq!(
-            deps["runtime"]["features"],
-            Value::try_from(["sync", "macros", "io-util", "rt", "time"])?
-        );
-        assert_eq!(
-            deps["laravel-rust"]["default-features"].as_bool(),
-            Some(false)
-        );
-        assert_eq!(
-            deps["laravel-rust"]["features"],
-            Value::try_from(["minijinja", "inertia"])?
+        assert!(
+            library_entry(r#"#[path = "../workers/entry.rs"] mod custom_handler;"#)?
+                == Entry::Custom
         );
         Ok(())
     }

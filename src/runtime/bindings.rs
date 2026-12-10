@@ -162,8 +162,25 @@ impl WorkersServiceProvider {
 }
 
 impl ServiceProvider for WorkersServiceProvider {
+    #[cfg(feature = "broadcasting")]
+    fn config(&self, config: &mut laravel::config::Config, _: &laravel::config::Env) {
+        use laravel::config::broadcasting::ConnectionConfig;
+        use std::sync::Arc;
+
+        if let Ok(namespace) = self.env.durable_object("LIVE") {
+            let driver = crate::broadcast::DurableBroadcast::new(namespace, "rooms.");
+            config
+                .broadcasting
+                .add_connection("workers", ConnectionConfig::Custom(Arc::new(driver)));
+        }
+    }
+
     fn register(&self, services: &mut Registrar) {
         services.instance(self.env.clone());
+        #[cfg(feature = "workflows")]
+        services
+            .routing()
+            .routes(crate::workflow::register_discovered);
         #[cfg(feature = "r2-storage")]
         self.register_storage(services);
     }

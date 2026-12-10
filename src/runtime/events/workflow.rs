@@ -208,19 +208,53 @@ pub fn register<W: laravel::workflow::Workflow>(route: &mut laravel::routing::Ro
 async fn handle<W: laravel::workflow::Workflow>(
     request: laravel::http::Request,
 ) -> Result<laravel::axum::Json<W::Output>> {
-    let env = request
-        .extension::<worker::Env>()
-        .ok_or_else(|| laravel::abort(404))?;
-    let invocation = Invocation::from_env(env)
-        .map_err(|error| Error::msg(error.to_string()))?
-        .ok_or_else(|| laravel::abort(404))?;
-
+    let invocation = authorized_invocation(&request)?;
     let input = decode_input(request.into_http().into_body()).await?;
     let (id, timestamp) = input.run_metadata()?;
     let workflow = W::__restore(input.payload).await?;
 
     let output = SendFuture::new(laravel::workflow::execute(
         workflow,
+        id,
+        timestamp,
+        std::sync::Arc::new(invocation.0),
+    ))
+    .await?;
+    Ok(laravel::axum::Json(output))
+}
+
+fn authorized_invocation(request: &laravel::http::Request) -> Result<Invocation> {
+    let env = request
+        .extension::<worker::Env>()
+        .ok_or_else(|| laravel::abort(404))?;
+    Invocation::from_env(env)
+        .map_err(|error| Error::msg(error.to_string()))?
+        .ok_or_else(|| laravel::abort(404))
+}
+
+/// Register the internal endpoint for workflows discovered by Laravel.
+pub fn register_discovered(route: &mut laravel::routing::Router) {
+    route
+        .post("/_laravel/registered-workflow", handle_registered)
+        .middleware(laravel::http::middleware::Timeout::none());
+}
+
+#[derive(serde::Deserialize, Serialize)]
+struct RegisteredInput<T> {
+    workflow: String,
+    input: T,
+}
+
+async fn handle_registered(
+    request: laravel::http::Request,
+) -> Result<laravel::axum::Json<serde_json::Value>> {
+    let invocation = authorized_invocation(&request)?;
+    let input: Input<RegisteredInput<serde_json::Value>> =
+        decode_input(request.into_http().into_body()).await?;
+    let (id, timestamp) = input.run_metadata()?;
+    let output = SendFuture::new(laravel::workflow::execute_registered(
+        &input.payload.workflow,
+        input.payload.input,
         id,
         timestamp,
         std::sync::Arc::new(invocation.0),
@@ -255,6 +289,24 @@ async fn decode_input<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|error| Error::msg(error.to_string()))?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Start a registered Laravel workflow on the shared setup binding.
+pub async fn ensure_registered<W: laravel::workflow::Workflow>(
+    env: &worker::Env,
+    id: &str,
+    input: impl Serialize,
+) -> Result<()> {
+    ensure_started(
+        env,
+        "LARAVEL_WORKFLOWS",
+        id,
+        RegisteredInput {
+            workflow: W::NAME.into(),
+            input,
+        },
+    )
+    .await
 }
 
 /// Start the named instance, accepting an existing instance with the same ID.

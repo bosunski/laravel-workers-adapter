@@ -1,7 +1,9 @@
-use laravel::{Result, db::MigrationPlan};
+use laravel::{Result, db::Transaction};
 
-pub fn migrate(plan: &mut MigrationPlan<'_>) -> Result<()> {
-    plan.create("labels", |table| {
-        table.string("key").primary();
-    })
+pub async fn migrate(tx: &mut Transaction<'_>) -> Result<()> {
+    tx.schema()
+        .create("labels", |table| {
+            table.string("key").primary();
+        })
+        .await
 }

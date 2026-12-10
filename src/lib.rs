@@ -1,16 +1,14 @@
-#[cfg(not(target_arch = "wasm32"))]
-mod build;
 #[cfg(target_arch = "wasm32")]
 mod runtime;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "broadcasting"))]
-pub use build::broadcast as broadcast_build;
+pub use laravel_workers_build::broadcast as broadcast_build;
 #[cfg(all(not(target_arch = "wasm32"), feature = "entrypoint-build"))]
-pub use build::entrypoint as entrypoint_build;
+pub use laravel_workers_build::entrypoint as entrypoint_build;
 #[cfg(all(not(target_arch = "wasm32"), feature = "vite-build"))]
-pub use build::vite as vite_build;
+pub use laravel_workers_build::vite as vite_build;
 #[cfg(all(not(target_arch = "wasm32"), feature = "workflows"))]
-pub use build::workflow as workflow_build;
+pub use laravel_workers_build::workflow as workflow_build;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "commands"))]
 pub use laravel_workers_commands::WorkersCommands;

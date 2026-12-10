@@ -65,3 +65,71 @@ pub async fn fetch(
     let app = configure(app, &env, &request_origin(&request)?)?;
     crate::fetch(app, request, env).await
 }
+
+/// Serve the scaffolded app with the standard Worker environment and bindings.
+pub async fn serve(
+    app: ApplicationBuilder,
+    request: HttpRequest,
+    env: Env,
+) -> worker::Result<worker::Response> {
+    let app = configure(app, &env, &request_origin(&request)?)?;
+    let bindings = crate::WorkerBindings::new(app, &env);
+    #[cfg(feature = "d1-database")]
+    let response = {
+        use crate::database::D1Migrations;
+        use std::rc::Rc;
+
+        thread_local! {
+            static MIGRATIONS: Rc<D1Migrations> = Rc::new(D1Migrations::new("d1"));
+        }
+        let app = bindings.d1("d1", "DB")?.finish();
+        MIGRATIONS.with(Rc::clone).fetch(app, request, env).await?
+    };
+    #[cfg(not(feature = "d1-database"))]
+    let response = crate::fetch(bindings.finish(), request, env).await?;
+
+    response.try_into()
+}
+
+/// Export the fetch handler, embedding `resources/views` when Vite is enabled.
+/// Use `views = "path"` for a custom directory or `views = false` to skip embedding.
+#[macro_export]
+macro_rules! worker_entry {
+    ($app:expr $(,)?) => {
+        $crate::__worker_default_entry!($app);
+    };
+    ($app:expr, views = false $(,)?) => {
+        $crate::worker_entry!(@fetch $app);
+    };
+    ($app:expr, views = $views:literal $(,)?) => {
+        $crate::worker_entry!(@fetch $crate::vite_views!($app, $views));
+    };
+    (@fetch $app:expr) => {
+        #[::worker::event(fetch)]
+        async fn fetch(
+            request: ::worker::HttpRequest,
+            env: ::worker::Env,
+            _: ::worker::Context,
+        ) -> ::worker::Result<::worker::Response> {
+            $crate::starter::serve($app, request, env).await
+        }
+    };
+}
+
+#[cfg(feature = "vite")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __worker_default_entry {
+    ($app:expr) => {
+        $crate::worker_entry!($app, views = "resources/views");
+    };
+}
+
+#[cfg(not(feature = "vite"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __worker_default_entry {
+    ($app:expr) => {
+        $crate::worker_entry!(@fetch $app);
+    };
+}

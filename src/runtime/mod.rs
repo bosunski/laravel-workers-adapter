@@ -13,7 +13,7 @@ mod views;
 #[cfg(feature = "broadcasting")]
 pub mod broadcast {
     pub use super::drivers::broadcast::DurableBroadcast;
-    pub use super::events::broadcast::subscribe;
+    pub use super::events::broadcast::{subscribe, subscribe_with_socket_id};
 }
 
 #[cfg(feature = "queues")]
