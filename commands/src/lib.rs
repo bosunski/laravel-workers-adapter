@@ -208,7 +208,10 @@ async fn setup(
     };
     let original_ignore = ignore.len();
     for pattern in ["/.dev.vars", "/.wrangler/", "/target/"] {
-        if !ignore.lines().any(|line| line == pattern) {
+        if !ignore
+            .lines()
+            .any(|line| line.trim_end_matches('/') == pattern.trim_end_matches('/'))
+        {
             if !ignore.is_empty() && !ignore.ends_with('\n') {
                 ignore.push('\n');
             }
@@ -256,6 +259,25 @@ async fn setup(
             let mut file = OpenOptions::new().append(true).open(lib)?;
             writeln!(file, "\n#[cfg(target_arch = \"wasm32\")]\n{entry_source}")?;
             console.line("Registered Worker entry in src/lib.rs");
+        }
+    }
+
+    if !dry_run {
+        let status = Command::new("cargo")
+            .current_dir(root)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--filter-platform",
+                "wasm32-unknown-unknown",
+            ])
+            .stdout(std::process::Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(Error::msg(
+                "Cargo could not resolve the application's native and Wasm dependencies.",
+            ));
         }
     }
 

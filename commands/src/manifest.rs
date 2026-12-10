@@ -5,6 +5,15 @@ const NATIVE: &str = r#"cfg(not(target_arch = "wasm32"))"#;
 pub(super) const WASM: &str = r#"cfg(target_arch = "wasm32")"#;
 
 pub(super) fn configure(doc: &mut DocumentMut, features: &[String]) -> Result<()> {
+    for path in [
+        &["lib"][..],
+        &["patch", "crates-io"],
+        &["target", NATIVE, "dependencies"],
+        &["target", WASM, "dependencies"],
+        &["package", "metadata", "wasm-pack", "profile", "release"],
+    ] {
+        ensure_table(doc.as_table_mut(), path)?;
+    }
     let mut crate_types = doc
         .get("lib")
         .and_then(|lib| lib.get("crate-type"))
@@ -83,6 +92,24 @@ pub(super) fn configure(doc: &mut DocumentMut, features: &[String]) -> Result<()
                 .into_iter()
                 .collect::<Array>(),
         );
+    }
+    Ok(())
+}
+
+// Use section headers for new tables so each dependency gets its own editable line.
+fn ensure_table(mut table: &mut dyn toml_edit::TableLike, path: &[&str]) -> Result<()> {
+    for (index, key) in path.iter().enumerate() {
+        let item = table.entry(key).or_insert_with(|| {
+            let mut section = Table::new();
+            section.set_implicit(index + 1 < path.len());
+            Item::Table(section)
+        });
+        table = item.as_table_like_mut().ok_or_else(|| {
+            Error::msg(format!(
+                "Expected {} to be a table in Cargo.toml.",
+                path.join(".")
+            ))
+        })?;
     }
     Ok(())
 }
@@ -222,6 +249,7 @@ runtime = { package = "tokio", version = "1", features = ["full"] }
         assert!(wasm.get("wasm-bindgen").is_some());
         let first = doc.to_string();
         assert!(first.contains("# Shared application dependency."));
+        assert!(first.contains("[target.'cfg(target_arch = \"wasm32\")'.dependencies]"));
         let mut rerun = first.parse()?;
         configure(&mut rerun, &[])?;
         assert_eq!(first, rerun.to_string());
