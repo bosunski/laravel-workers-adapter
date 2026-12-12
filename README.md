@@ -1,9 +1,11 @@
 # Laravel Rust on Cloudflare Workers
 
+> [!WARNING]
+> This is an experimental, independent integration for Laravel Rust. It
+> supports Laravel Rust `0.3.0`. Setup pins the Workers framework fork for the native and Wasm builds.
+
 Run an existing Laravel Rust app on Cloudflare Workers with the same routes, models,
-and schema migrations you use on a native server. This experimental, independent
-adapter supports Laravel Rust `0.3.0` and pins the same framework fork for both
-targets. See the [compatibility tenets](COMPATIBILITY.md).
+and schema migrations you use on a native server. See the [compatibility tenets](COMPATIBILITY.md).
 
 ## Run the official Inertia starter
 
