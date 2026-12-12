@@ -25,6 +25,10 @@ impl D1Sqlite {
         Self(Arc::new(SendWrapper::new(database)))
     }
 
+    pub(super) fn database(&self) -> &D1Database {
+        &self.0
+    }
+
     fn prepare(&self, statement: SqliteStatement) -> Result<D1PreparedStatement, DatabaseError> {
         let bindings = statement
             .bindings

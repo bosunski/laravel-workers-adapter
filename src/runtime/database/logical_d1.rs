@@ -1,0 +1,368 @@
+mod directory;
+
+use std::{collections::BTreeSet, rc::Rc};
+
+use directory::{Directory, Layout};
+use futures_util::{future::BoxFuture, lock::Mutex};
+use laravel::{
+    config::database::ConnectionConfig,
+    container::Container,
+    db::{
+        DatabaseError, DatabaseManager, Migrations, Migrator, SqliteBinding, SqliteCell,
+        SqliteResponse, SqliteStatement,
+    },
+    foundation::ApplicationBuilder,
+};
+use serde::Deserialize;
+use worker::{
+    D1Database, Env, Error,
+    send::{SendFuture, SendWrapper},
+};
+
+use super::{
+    D1Sqlite, binding_error,
+    sharded_d1::{ShardMarker, ShardedD1},
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Topology {
+    connection: String,
+    table: String,
+    key: String,
+    directory: String,
+    bindings: Vec<String>,
+}
+
+thread_local! {
+    static INITIALIZED: Rc<Mutex<Option<Layout>>> = Rc::new(Mutex::new(None));
+}
+
+pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<ApplicationBuilder> {
+    const CONFIG: &str = "D1_TABLE_SHARDS";
+    if !js_sys::Reflect::has(env, &CONFIG.into()).map_err(Error::from)? {
+        return Ok(app);
+    }
+    let topology: Topology = env.object_var(CONFIG)?;
+    if [&topology.connection, &topology.table, &topology.key]
+        .into_iter()
+        .any(|name| !identifier(name))
+        || topology.connection == "d1"
+        || topology.bindings.len() < 2
+        || topology.bindings.iter().collect::<BTreeSet<_>>().len() != topology.bindings.len()
+        || topology
+            .bindings
+            .iter()
+            .any(|name| name == &topology.directory || name == "DB")
+    {
+        return Err(Error::RustError(
+            "Invalid D1_TABLE_SHARDS configuration".into(),
+        ));
+    }
+
+    let env = SendWrapper::new(env.clone());
+    Ok(app.booted(move |app| {
+        SendFuture::new(async move {
+            let databases = topology
+                .bindings
+                .iter()
+                .map(|name| env.d1(name).map(D1Sqlite::new))
+                .collect::<worker::Result<Vec<_>>>()
+                .map_err(binding_error)?;
+            let directory = Directory::new(
+                env.d1(&topology.directory).map_err(binding_error)?,
+                topology.connection.clone(),
+            );
+            let cache = INITIALIZED.with(Rc::clone);
+            let mut cached = cache.lock().await;
+            let layout = match cached.as_ref() {
+                Some(layout) => layout,
+                None => {
+                    cached.insert(prepare_shards(&app, &directory, &topology, &databases).await?)
+                }
+            };
+            let shards = databases
+                .into_iter()
+                .zip(&layout.shards)
+                .map(|(database, identity)| Shard {
+                    query: database,
+                    identity: identity.clone(),
+                })
+                .collect();
+            app.resolve::<DatabaseManager>().await?.add_sqlite_binding(
+                &topology.connection,
+                ConnectionConfig::new(format!("d1://{}", topology.connection)),
+                LogicalTable {
+                    table: topology.table,
+                    key: topology.key,
+                    shards,
+                    directory,
+                    initial_shards: layout.initial_shards,
+                },
+            );
+            Ok::<_, laravel::Error>(())
+        })
+    }))
+}
+
+async fn prepare_shards(
+    app: &Container,
+    directory: &Directory,
+    topology: &Topology,
+    databases: &[D1Sqlite],
+) -> laravel::Result<Layout> {
+    directory.bootstrap().await.map_err(binding_error)?;
+    let ledger = app.resolve::<Migrations>().await?;
+    let catalog = ledger.for_connection(&topology.connection, false);
+    let manager = DatabaseManager::new(&app.config().database, &app.config().app.base_path);
+
+    loop {
+        let (previous, mut layout) = match directory.load(topology).await.map_err(binding_error)? {
+            Some((stored, layout)) => (Some(stored), layout),
+            None => (
+                None,
+                Layout {
+                    initial_shards: databases.len(),
+                    shards: Vec::new(),
+                },
+            ),
+        };
+        let published_count = layout.shards.len();
+        for (database, name) in databases
+            .iter()
+            .zip(&topology.bindings)
+            .skip(published_count)
+        {
+            let marker = ShardedD1::initialize_shard(database.database(), name)
+                .await
+                .map_err(binding_error)?;
+            layout.shards.push(marker);
+        }
+
+        for (database, identity) in databases.iter().zip(&layout.shards) {
+            verify(database.database(), identity).await?;
+            manager.add_sqlite_binding(
+                &topology.connection,
+                ConnectionConfig::new(format!("d1://{}", identity.binding)),
+                database.clone(),
+            );
+            Migrator {
+                connection: manager.connection(&topology.connection)?,
+                migrations: &catalog,
+            }
+            .migrate(|_| {})
+            .await?;
+        }
+
+        // A database can receive rows only after its schema is ready and its identity is published.
+        if layout.shards.len() == published_count
+            || directory
+                .publish(topology, previous.as_deref(), &layout)
+                .await
+                .map_err(binding_error)?
+        {
+            return Ok(layout);
+        }
+    }
+}
+
+async fn verify(database: &D1Database, identity: &ShardMarker) -> Result<(), DatabaseError> {
+    let marker = ShardedD1::verify_identity(database, &identity.binding, &identity.identity)
+        .await
+        .map_err(binding_error)?;
+    if marker.partition_key.is_some() {
+        return Err(binding_error("D1 shard already belongs to a partition"));
+    }
+    Ok(())
+}
+
+struct Shard {
+    query: D1Sqlite,
+    identity: ShardMarker,
+}
+
+struct LogicalTable {
+    table: String,
+    key: String,
+    shards: Vec<Shard>,
+    directory: Directory,
+    initial_shards: usize,
+}
+
+impl LogicalTable {
+    async fn run(
+        &self,
+        statement: SqliteStatement,
+        returns_rows: bool,
+    ) -> Result<SqliteResponse, DatabaseError> {
+        let operation = self.operation(&statement).ok_or_else(|| {
+            binding_error("Sharded D1 supports single-row inserts with an explicit text key and primary-key lookups")
+        })?;
+        let key = operation.key();
+        let hash = stable_hash(key);
+        let original = &self.shards[hash % self.initial_shards];
+        let shard = match self.directory.lookup(key).await.map_err(binding_error)? {
+            Some(binding) => self.binding(&binding)?,
+            None if matches!(operation, Operation::Insert(_)) => {
+                let target = &self.shards[hash % self.shards.len()];
+                let target = if target.identity.binding != original.identity.binding
+                    && self.contains(original, key).await?
+                {
+                    original
+                } else {
+                    target
+                };
+                verify(target.query.database(), &target.identity).await?;
+                let binding = self
+                    .directory
+                    .reserve(key, &target.identity.binding)
+                    .await
+                    .map_err(binding_error)?;
+                self.binding(&binding)?
+            }
+            None => original,
+        };
+        verify(shard.query.database(), &shard.identity).await?;
+        if returns_rows {
+            shard.query.query(statement).await
+        } else {
+            shard.query.execute(statement).await
+        }
+    }
+
+    fn binding(&self, name: &str) -> Result<&Shard, DatabaseError> {
+        self.shards
+            .iter()
+            .find(|shard| shard.identity.binding == name)
+            .ok_or_else(|| {
+                binding_error("The D1 binding for this record is not available in this deployment")
+            })
+    }
+
+    async fn contains(&self, shard: &Shard, key: &str) -> Result<bool, DatabaseError> {
+        verify(shard.query.database(), &shard.identity).await?;
+        // Rows written by the original fixed-layout adapter have no directory entry.
+        let sql = format!(
+            "select 1 as present from `{}` where `{}` = ?1",
+            self.table, self.key
+        );
+        shard
+            .query
+            .database()
+            .prepare(sql)
+            .bind(&[key.into()])
+            .map_err(binding_error)?
+            .first::<u32>(Some("present"))
+            .await
+            .map(|row| row.is_some())
+            .map_err(binding_error)
+    }
+
+    fn operation<'a>(&self, statement: &'a SqliteStatement) -> Option<Operation<'a>> {
+        let text = &statement.sql;
+        let table = &self.table;
+        let key = &self.key;
+        let source = format!(" from `{table}` where ");
+        if let Some((projection, predicate)) = text
+            .strip_prefix("select ")
+            .and_then(|select| select.split_once(&source))
+        {
+            let prefix = format!("`{table}`.");
+            let columns_only = projection
+                .split(", ")
+                .all(|field| column_name(field.strip_prefix(&prefix).unwrap_or(field)).is_some());
+            if projection != "*" && projection != format!("{prefix}*") && !columns_only {
+                return None;
+            }
+            let predicate = predicate.strip_suffix(" limit 1").unwrap_or(predicate);
+            let plain = format!("`{key}` = ?");
+            let qualified = format!("{prefix}`{key}` = ?");
+            return match statement.bindings.as_slice() {
+                [SqliteCell::Text(value)] if predicate == plain || predicate == qualified => {
+                    Some(Operation::Find(value))
+                }
+                _ => None,
+            };
+        }
+
+        // Match only the query builder's one-row INSERT form. Every value must be bound.
+        let insert = format!("insert into `{table}` (");
+        let (columns, values) = text.strip_prefix(&insert)?.split_once(") values (")?;
+        let (values, returning) = values.split_once(')')?;
+        let columns = columns
+            .split(", ")
+            .map(column_name)
+            .collect::<Option<Vec<_>>>()?;
+        if columns.len() != statement.bindings.len()
+            || !values
+                .split(", ")
+                .eq(std::iter::repeat_n("?", columns.len()))
+            || (!returning.is_empty()
+                && returning != " returning *"
+                && !returning.strip_prefix(" returning ").is_some_and(|fields| {
+                    fields.split(", ").all(|field| column_name(field).is_some())
+                }))
+        {
+            return None;
+        }
+        match &statement.bindings[columns.iter().position(|column| *column == key)?] {
+            SqliteCell::Text(value) => Some(Operation::Insert(value)),
+            _ => None,
+        }
+    }
+}
+
+enum Operation<'a> {
+    Find(&'a str),
+    Insert(&'a str),
+}
+
+impl<'a> Operation<'a> {
+    fn key(&self) -> &'a str {
+        match self {
+            Self::Find(key) | Self::Insert(key) => key,
+        }
+    }
+}
+
+fn stable_hash(key: &str) -> usize {
+    key.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    }) as usize
+}
+
+impl SqliteBinding for LogicalTable {
+    fn execute(
+        &self,
+        statement: SqliteStatement,
+    ) -> BoxFuture<'_, Result<SqliteResponse, DatabaseError>> {
+        Box::pin(SendFuture::new(self.run(statement, false)))
+    }
+
+    fn query(
+        &self,
+        statement: SqliteStatement,
+    ) -> BoxFuture<'_, Result<SqliteResponse, DatabaseError>> {
+        Box::pin(SendFuture::new(self.run(statement, true)))
+    }
+
+    fn batch(&self, _statements: Vec<SqliteStatement>) -> BoxFuture<'_, Result<(), DatabaseError>> {
+        Box::pin(async {
+            Err(binding_error(
+                "Batches are unsupported on a sharded D1 table",
+            ))
+        })
+    }
+}
+
+fn column_name(name: &str) -> Option<&str> {
+    let name = name.strip_prefix('`')?.strip_suffix('`')?;
+    identifier(name).then_some(name)
+}
+
+fn identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}

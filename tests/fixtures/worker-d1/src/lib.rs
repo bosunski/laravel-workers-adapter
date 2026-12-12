@@ -1,14 +1,93 @@
 #![cfg(target_arch = "wasm32")]
 
+use std::rc::Rc;
+
 use laravel::foundation::ApplicationBuilder;
+use laravel::model::{create, model};
 use laravel::{
     db::{SqliteCell, SqliteStatement, connection, migrations, table, values},
     prelude::*,
 };
+use laravel_workers::{
+    database::{ShardedD1, ShardedD1Error},
+    starter,
+};
+use worker::{Context, Env, HttpRequest, Response, event};
 
 migrations!(fn catalog = "migrations");
 
-laravel_workers::worker_entry!(configure(), views = false);
+thread_local! {
+    static INITIAL_SHARDS: Rc<ShardedD1> = Rc::new(ShardedD1::new("DIRECTORY", &["DB_01"]));
+    static SHARDS: Rc<ShardedD1> = Rc::new(ShardedD1::new("DIRECTORY", &["DB_01", "DB_02", "ALIAS"]));
+}
+
+#[event(fetch)]
+async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<Response> {
+    let path = request.uri().path().to_owned();
+    let origin = starter::request_origin(&request)?;
+    let app = starter::configure(configure(), &env, &origin)?;
+    let shards = SHARDS.with(Rc::clone);
+    if let Some(binding) = path.strip_prefix("/test/register-broken/") {
+        // This migration catalog cannot succeed on the selected fresh shard.
+        let app = app.with_migrations(broken_catalog());
+        return result_response(shards.register_shard(app, &env, binding).await);
+    }
+    if let Some(binding) = path.strip_prefix("/test/register/") {
+        return result_response(shards.register_shard(app, &env, binding).await);
+    }
+    if let Some(key) = path.strip_prefix("/test/create/") {
+        return result_response(shards.create_partition(&env, key).await);
+    }
+    let (router, partition) = if let Some(key) = path.strip_prefix("/api/shards/initial/") {
+        (INITIAL_SHARDS.with(Rc::clone), key)
+    } else if let Some(key) = path.strip_prefix("/api/shards/expanded/") {
+        (shards, key)
+    } else {
+        return starter::serve(configure(), request, env).await;
+    };
+    match router.fetch(app, request, env, partition).await {
+        Ok(response) => Ok(response),
+        Err(error) => result_response(Err(error)),
+    }
+}
+
+fn result_response(result: Result<(), ShardedD1Error>) -> worker::Result<Response> {
+    match result {
+        Ok(()) => Response::empty().map(|response| response.with_status(204)),
+        Err(error) => {
+            let status = match error {
+                ShardedD1Error::UnknownPartition => 404,
+                ShardedD1Error::NoCapacity | ShardedD1Error::IdentityMismatch => 409,
+                ShardedD1Error::MissingBinding => 503,
+                _ => 500,
+            };
+            Response::error(error.to_string(), status)
+        }
+    }
+}
+
+migrations!(fn broken_catalog = "broken-migrations");
+
+#[model(table = "labels")]
+struct Label {
+    #[key]
+    key: String,
+    value: Option<String>,
+}
+
+async fn write_label(Json(value): Json<String>) -> laravel::Result<Json<Label>> {
+    Ok(Json(
+        create!(Label {
+            key: "shared-id",
+            value
+        })
+        .await?,
+    ))
+}
+
+async fn read_label() -> laravel::Result<Json<Option<Label>>> {
+    Ok(Json(Label::find("shared-id".to_owned()).await?))
+}
 
 fn configure() -> ApplicationBuilder {
     laravel::Application::configure()
@@ -16,6 +95,13 @@ fn configure() -> ApplicationBuilder {
         .with_routing(|routes, _| {
             routes.api(|router| {
                 router.get("/labels", labels);
+                for path in [
+                    "/shards/initial/{partition}",
+                    "/shards/expanded/{partition}",
+                ] {
+                    router.get(path, read_label);
+                    router.post(path, write_label);
+                }
             });
             routes.web(|router| {
                 router.post("/guarded", async || "accepted");

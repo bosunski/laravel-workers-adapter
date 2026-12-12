@@ -10,6 +10,26 @@
             "binding": "DB",
             "database_name": "local-test",
             "database_id": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+            "binding": "DB_02",
+            "database_name": "local-test-shard-02",
+            "database_id": "00000000-0000-4000-8000-000000000002"
+        },
+        {
+            "binding": "DIRECTORY",
+            "database_name": "local-test-directory",
+            "database_id": "00000000-0000-4000-8000-000000000003"
+        },
+        {
+            "binding": "DB_01",
+            "database_name": "local-test-db_01",
+            "database_id": "00000000-0000-4000-8000-000000000004"
+        },
+        {
+            "binding": "ALIAS",
+            "database_name": "local-test-alias",
+            "database_id": "00000000-0000-4000-8000-000000000002"
         }
     ]
 }

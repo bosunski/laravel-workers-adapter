@@ -1,0 +1,398 @@
+use std::cell::Cell;
+
+use futures_util::lock::Mutex;
+use laravel::{Application, foundation::ApplicationBuilder};
+use serde::{Deserialize, Serialize};
+use worker::{D1Database, Env, Error, HttpRequest, Response};
+
+use super::D1Migrations;
+use crate::WorkerBindings;
+
+#[derive(Debug)]
+pub enum ShardedD1Error {
+    EmptyPartition,
+    UnknownPartition,
+    NoCapacity,
+    MissingBinding,
+    ShardNotReady,
+    IdentityMismatch,
+    PartitionMismatch,
+    Worker(Error),
+}
+
+impl std::fmt::Display for ShardedD1Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyPartition => f.write_str("A D1 partition key is required."),
+            Self::UnknownPartition => f.write_str("The D1 partition does not exist."),
+            Self::NoCapacity => f.write_str("No registered D1 shard is available."),
+            Self::MissingBinding => {
+                f.write_str("The D1 shard binding is missing from this deployment.")
+            }
+            Self::ShardNotReady => f.write_str("The assigned D1 shard is not registered."),
+            Self::IdentityMismatch => {
+                f.write_str("The D1 shard identity does not match the directory.")
+            }
+            Self::PartitionMismatch => {
+                f.write_str("The D1 shard owner does not match the directory.")
+            }
+            Self::Worker(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ShardedD1Error {}
+
+impl From<Error> for ShardedD1Error {
+    fn from(error: Error) -> Self {
+        Self::Worker(error)
+    }
+}
+
+impl From<ShardedD1Error> for Error {
+    fn from(error: ShardedD1Error) -> Self {
+        match error {
+            ShardedD1Error::Worker(error) => error,
+            other => Error::RustError(other.to_string()),
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, ShardedD1Error>;
+
+#[derive(Deserialize)]
+struct ShardIdentity {
+    binding: String,
+    identity: String,
+    state: i32,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct ShardMarker {
+    pub(super) binding: String,
+    pub(super) identity: String,
+    pub(super) partition_key: Option<String>,
+}
+
+/// Routes each partition to a manually provisioned D1 database.
+/// Keep one router per isolate and a dedicated directory database.
+pub struct ShardedD1 {
+    directory: &'static str,
+    directory_ready: Cell<bool>,
+    shards: Vec<(&'static str, Mutex<D1Migrations>)>,
+}
+
+impl ShardedD1 {
+    pub fn new(directory: &'static str, bindings: &[&'static str]) -> Self {
+        Self {
+            directory,
+            directory_ready: Cell::new(false),
+            shards: bindings
+                .iter()
+                .map(|&binding| (binding, Mutex::new(D1Migrations::new("d1"))))
+                .collect(),
+        }
+    }
+
+    /// Initialize an empty shard, or retry a previous registration. Only call
+    /// this from a trusted operator path. A shard becomes ready after migration.
+    pub async fn register_shard(
+        &self,
+        app: ApplicationBuilder,
+        env: &Env,
+        binding: &str,
+    ) -> Result<()> {
+        let (name, migrations) = self.configured_shard(binding)?;
+        let database = Self::bound_database(env, name)?;
+        let directory = self.directory(env).await?;
+        let migration = migrations.lock().await;
+
+        let shard = match Self::registered_shard(&directory, name).await? {
+            Some(shard) => shard,
+            None => {
+                let marker = Self::initialize_shard(&database, name).await?;
+                directory
+                    .prepare(
+                        "INSERT INTO _laravel_d1_shards (binding, identity)
+                         VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                    )
+                    .bind(&[name.into(), marker.identity.into()])?
+                    .run()
+                    .await?;
+                Self::registered_shard(&directory, name)
+                    .await?
+                    .ok_or(ShardedD1Error::IdentityMismatch)?
+            }
+        };
+        Self::verify_identity(&database, &shard.binding, &shard.identity).await?;
+        migration
+            .boot(WorkerBindings::new(app, env).d1("d1", name)?.finish())
+            .await?;
+        directory
+            .prepare("UPDATE _laravel_d1_shards SET state = 2 WHERE binding = ?1 AND identity = ?2")
+            .bind(&[name.into(), shard.identity.as_str().into()])?
+            .run()
+            .await?;
+        Ok(())
+    }
+
+    /// Assign a ready shard from an authorized application creation flow.
+    /// Retrying the same key returns the existing assignment.
+    pub async fn create_partition(&self, env: &Env, partition: &str) -> Result<()> {
+        Self::validate_partition(partition)?;
+        let directory = self.directory(env).await?;
+        if let Some(shard) = Self::placement(&directory, partition).await? {
+            return self.confirm_partition(env, &shard, partition).await;
+        }
+
+        for &(name, _) in &self.shards {
+            let available = directory
+                .prepare(
+                    "SELECT * FROM _laravel_d1_shards AS shard
+                     WHERE binding = ?1 AND state = 2 AND NOT EXISTS (
+                         SELECT 1 FROM _laravel_d1_placements WHERE binding = shard.binding
+                     )",
+                )
+                .bind(&[name.into()])?
+                .first::<ShardIdentity>(None)
+                .await?;
+            if let Some(shard) = available {
+                let marker = Self::verify_identity(
+                    &Self::bound_database(env, name)?,
+                    &shard.binding,
+                    &shard.identity,
+                )
+                .await?;
+                if marker.partition_key.is_some() {
+                    // A concurrent claim or a directory restore may explain the discrepancy.
+                    continue;
+                }
+                directory
+                    .prepare(
+                        "INSERT INTO _laravel_d1_placements (partition_key, binding)
+                         SELECT ?1, binding FROM _laravel_d1_shards
+                         WHERE binding = ?2 AND identity = ?3 AND state = 2
+                         ON CONFLICT DO NOTHING",
+                    )
+                    .bind(&[
+                        partition.into(),
+                        name.into(),
+                        shard.identity.as_str().into(),
+                    ])?
+                    .run()
+                    .await?;
+                if let Some(assigned) = Self::placement(&directory, partition).await? {
+                    return self.confirm_partition(env, &assigned, partition).await;
+                }
+            }
+        }
+
+        // A concurrent retry may have claimed a shard after our first lookup.
+        let assigned = Self::placement(&directory, partition)
+            .await?
+            .ok_or(ShardedD1Error::NoCapacity)?;
+        self.confirm_partition(env, &assigned, partition).await
+    }
+
+    /// Boot Laravel on an existing, authorized partition. This never allocates a shard.
+    pub async fn open_partition(
+        &self,
+        app: ApplicationBuilder,
+        env: &Env,
+        partition: &str,
+    ) -> Result<Application> {
+        Self::validate_partition(partition)?;
+        let directory = self.directory(env).await?;
+        let shard = Self::placement(&directory, partition)
+            .await?
+            .ok_or(ShardedD1Error::UnknownPartition)?;
+        let database = self.placement_database(env, &shard)?;
+        let marker = Self::verify_identity(&database, &shard.binding, &shard.identity).await?;
+        if marker.partition_key.as_deref() != Some(partition) {
+            return Err(ShardedD1Error::PartitionMismatch);
+        }
+        let (name, migrations) = self.configured_shard(&shard.binding)?;
+        let app = WorkerBindings::new(app, env).d1("d1", name)?.finish();
+        Ok(migrations.lock().await.boot(app).await?)
+    }
+
+    pub async fn fetch(
+        &self,
+        app: ApplicationBuilder,
+        request: HttpRequest,
+        env: Env,
+        partition: &str,
+    ) -> Result<Response> {
+        let app = self.open_partition(app, &env, partition).await?;
+        Ok(crate::runtime::http::incoming::route(app, request, env)
+            .await?
+            .try_into()?)
+    }
+
+    fn validate_partition(partition: &str) -> Result<()> {
+        if partition.trim().is_empty() {
+            return Err(ShardedD1Error::EmptyPartition);
+        }
+        Ok(())
+    }
+
+    fn configured_shard(&self, binding: &str) -> Result<(&'static str, &Mutex<D1Migrations>)> {
+        self.shards
+            .iter()
+            .find(|(name, _)| *name == binding && *name != self.directory)
+            .map(|(name, migrations)| (*name, migrations))
+            .ok_or(ShardedD1Error::MissingBinding)
+    }
+
+    fn bound_database(env: &Env, binding: &str) -> Result<D1Database> {
+        env.d1(binding).map_err(|_| ShardedD1Error::MissingBinding)
+    }
+
+    async fn directory(&self, env: &Env) -> Result<D1Database> {
+        let directory = Self::bound_database(env, self.directory)?;
+        if !self.directory_ready.get() {
+            directory
+                .batch(vec![
+                    directory.prepare(
+                        "CREATE TABLE IF NOT EXISTS _laravel_d1_shards (
+                            binding TEXT PRIMARY KEY NOT NULL,
+                            identity TEXT UNIQUE NOT NULL,
+                            state INTEGER NOT NULL DEFAULT 1 CHECK (state IN (1, 2))
+                        )",
+                    ),
+                    directory.prepare(
+                        "CREATE TABLE IF NOT EXISTS _laravel_d1_placements (
+                            partition_key TEXT PRIMARY KEY NOT NULL,
+                            binding TEXT UNIQUE NOT NULL
+                        )",
+                    ),
+                ])
+                .await?;
+            self.directory_ready.set(true);
+        }
+        Ok(directory)
+    }
+
+    async fn registered_shard(directory: &D1Database, name: &str) -> Result<Option<ShardIdentity>> {
+        Ok(directory
+            .prepare("SELECT * FROM _laravel_d1_shards WHERE binding = ?1")
+            .bind(&[name.into()])?
+            .first(None)
+            .await?)
+    }
+
+    pub(super) async fn initialize_shard(
+        database: &D1Database,
+        binding: &str,
+    ) -> Result<ShardMarker> {
+        // Mint the identity on the physical database so a retry after rebinding
+        // cannot copy an identity from one database to another.
+        database
+            .prepare(
+                "CREATE TABLE IF NOT EXISTS _laravel_d1_identity (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    binding TEXT NOT NULL,
+                    identity TEXT NOT NULL,
+                    partition_key TEXT
+                )",
+            )
+            .run()
+            .await?;
+        database
+            .prepare(
+                "INSERT INTO _laravel_d1_identity (singleton, binding, identity)
+                 SELECT 1, ?1, lower(hex(randomblob(16))) WHERE NOT EXISTS (
+                     SELECT 1 FROM sqlite_schema WHERE name NOT IN
+                     ('_laravel_d1_identity', '_cf_KV') AND name NOT LIKE 'sqlite_%'
+                 ) ON CONFLICT(singleton) DO NOTHING",
+            )
+            .bind(&[binding.into()])?
+            .run()
+            .await?;
+        Self::marker(database)
+            .await?
+            .filter(|marker| marker.binding == binding)
+            .ok_or(ShardedD1Error::IdentityMismatch)
+    }
+
+    async fn placement(directory: &D1Database, partition: &str) -> Result<Option<ShardIdentity>> {
+        Ok(directory
+            .prepare(
+                "SELECT placement.binding, COALESCE(shard.identity, '') AS identity,
+                        COALESCE(shard.state, 0) AS state
+                 FROM _laravel_d1_placements AS placement
+                 LEFT JOIN _laravel_d1_shards AS shard ON shard.binding = placement.binding
+                 WHERE placement.partition_key = ?1",
+            )
+            .bind(&[partition.into()])?
+            .first(None)
+            .await?)
+    }
+
+    fn placement_database(&self, env: &Env, shard: &ShardIdentity) -> Result<D1Database> {
+        if shard.state != 2 {
+            return Err(ShardedD1Error::ShardNotReady);
+        }
+        let (name, _) = self.configured_shard(&shard.binding)?;
+        Self::bound_database(env, name)
+    }
+
+    async fn confirm_partition(
+        &self,
+        env: &Env,
+        shard: &ShardIdentity,
+        partition: &str,
+    ) -> Result<()> {
+        let database = self.placement_database(env, shard)?;
+        let marker = Self::verify_identity(&database, &shard.binding, &shard.identity).await?;
+        if let Some(owner) = marker.partition_key {
+            return if owner == partition {
+                Ok(())
+            } else {
+                Err(ShardedD1Error::PartitionMismatch)
+            };
+        }
+
+        // The directory claim is already committed. A retry can finish this write.
+        database
+            .prepare(
+                "UPDATE _laravel_d1_identity SET partition_key = ?1
+                 WHERE singleton = 1 AND identity = ?2 AND partition_key IS NULL",
+            )
+            .bind(&[partition.into(), shard.identity.as_str().into()])?
+            .run()
+            .await?;
+        let marker = Self::verify_identity(&database, &shard.binding, &shard.identity).await?;
+        if marker.partition_key.as_deref() != Some(partition) {
+            return Err(ShardedD1Error::PartitionMismatch);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn verify_identity(
+        database: &D1Database,
+        binding: &str,
+        identity: &str,
+    ) -> Result<ShardMarker> {
+        Self::marker(database)
+            .await?
+            .filter(|marker| marker.binding == binding && marker.identity == identity)
+            .ok_or(ShardedD1Error::IdentityMismatch)
+    }
+
+    async fn marker(database: &D1Database) -> Result<Option<ShardMarker>> {
+        let table = database
+            .prepare("SELECT 1 AS present FROM sqlite_schema WHERE name = '_laravel_d1_identity' AND type = 'table'")
+            .first::<u32>(Some("present"))
+            .await?;
+        if table.is_none() {
+            return Ok(None);
+        }
+        Ok(database
+            .prepare(
+                "SELECT binding, identity, partition_key FROM _laravel_d1_identity WHERE singleton = 1",
+            )
+            .first(None)
+            .await?)
+    }
+}
