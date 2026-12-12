@@ -1,0 +1,180 @@
+use serde::{Deserialize, Serialize};
+use worker::{D1Database, Error, send::SendWrapper};
+
+use super::{ShardMarker, Topology};
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Layout {
+    pub(super) initial_shards: usize,
+    pub(super) shards: Vec<ShardMarker>,
+}
+
+impl Layout {
+    fn decode(stored: &str) -> worker::Result<Self> {
+        let value = js_sys::JSON::parse(stored)?;
+        if js_sys::Array::is_array(&value) {
+            let shards: Vec<ShardMarker> = serde_wasm_bindgen::from_value(value)?;
+            return Ok(Self {
+                initial_shards: shards.len(),
+                shards,
+            });
+        }
+        Ok(serde_wasm_bindgen::from_value(value)?)
+    }
+
+    pub(super) fn check(&self, bindings: &[String]) -> worker::Result<()> {
+        if self.initial_shards < 2
+            || self.initial_shards > self.shards.len()
+            || self.initial_shards > bindings.len()
+            || self
+                .shards
+                .iter()
+                .zip(bindings)
+                .any(|(shard, name)| shard.binding != *name)
+        {
+            return Err(Error::RustError(
+                "D1 shards must keep their original binding order. Add databases at the end of the list."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Directory {
+    database: SendWrapper<D1Database>,
+    connection: String,
+}
+
+impl Directory {
+    pub(super) fn new(database: D1Database, connection: String) -> Self {
+        Self {
+            database: SendWrapper::new(database),
+            connection,
+        }
+    }
+
+    pub(super) async fn bootstrap(&self) -> worker::Result<()> {
+        self.database
+            .batch(vec![
+                self.database.prepare(
+                    "CREATE TABLE IF NOT EXISTS _laravel_d1_table_topologies (
+                        connection TEXT PRIMARY KEY NOT NULL,
+                        table_name TEXT NOT NULL,
+                        key_column TEXT NOT NULL,
+                        shards TEXT NOT NULL
+                    )",
+                ),
+                self.database.prepare(
+                    "CREATE TABLE IF NOT EXISTS _laravel_d1_record_placements (
+                        connection TEXT NOT NULL,
+                        record_key TEXT NOT NULL,
+                        binding TEXT NOT NULL,
+                        PRIMARY KEY (connection, record_key)
+                    ) WITHOUT ROWID",
+                ),
+            ])
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn load(
+        &self,
+        topology: &Topology,
+    ) -> worker::Result<Option<(String, Layout)>> {
+        #[derive(Deserialize)]
+        struct Entry {
+            table_name: String,
+            key_column: String,
+            shards: String,
+        }
+
+        let entry = self
+            .database
+            .prepare(
+                "SELECT table_name, key_column, shards FROM _laravel_d1_table_topologies
+                 WHERE connection = ?1",
+            )
+            .bind(&[self.connection.as_str().into()])?
+            .first::<Entry>(None)
+            .await?;
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        if entry.table_name != topology.table || entry.key_column != topology.key {
+            return Err(Error::RustError(
+                "The logical D1 table or key changed".into(),
+            ));
+        }
+        let layout = Layout::decode(&entry.shards)?;
+        layout.check(&topology.bindings)?;
+        Ok(Some((entry.shards, layout)))
+    }
+
+    pub(super) async fn publish(
+        &self,
+        topology: &Topology,
+        previous: Option<&str>,
+        layout: &Layout,
+    ) -> worker::Result<bool> {
+        let payload = js_sys::JSON::stringify(&serde_wasm_bindgen::to_value(layout)?)?;
+        let result = if let Some(previous) = previous {
+            self.database
+                .prepare(
+                    "UPDATE _laravel_d1_table_topologies SET shards = ?1
+                     WHERE connection = ?2 AND shards = ?3",
+                )
+                .bind(&[
+                    payload.into(),
+                    self.connection.as_str().into(),
+                    previous.into(),
+                ])?
+                .run()
+                .await?
+        } else {
+            self.database
+                .prepare(
+                    "INSERT INTO _laravel_d1_table_topologies (connection, table_name, key_column, shards)
+                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT(connection) DO NOTHING",
+                )
+                .bind(&[
+                    self.connection.as_str().into(),
+                    topology.table.as_str().into(),
+                    topology.key.as_str().into(),
+                    payload.into(),
+                ])?
+                .run()
+                .await?
+        };
+        Ok(result.meta()?.and_then(|meta| meta.changes) == Some(1))
+    }
+
+    pub(super) async fn lookup(&self, key: &str) -> worker::Result<Option<String>> {
+        self.database
+            .prepare(
+                "SELECT binding FROM _laravel_d1_record_placements
+                 WHERE connection = ?1 AND record_key = ?2",
+            )
+            .bind(&[self.connection.as_str().into(), key.into()])?
+            .first(Some("binding"))
+            .await
+    }
+
+    pub(super) async fn reserve(&self, key: &str, binding: &str) -> worker::Result<String> {
+        // Competing deployments must agree on one destination before either writes a physical row.
+        let result = self.database
+            .prepare(
+                "INSERT INTO _laravel_d1_record_placements (connection, record_key, binding)
+                 VALUES (?1, ?2, ?3) ON CONFLICT(connection, record_key) DO NOTHING RETURNING binding",
+            )
+            .bind(&[self.connection.as_str().into(), key.into(), binding.into()])?
+            .first::<String>(Some("binding"))
+            .await?;
+        match result {
+            Some(binding) => Ok(binding),
+            None => self.lookup(key).await?.ok_or_else(|| {
+                Error::RustError("The reserved D1 record placement disappeared".into())
+            }),
+        }
+    }
+}

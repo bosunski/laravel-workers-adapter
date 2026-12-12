@@ -83,6 +83,7 @@ pub async fn serve(
             static MIGRATIONS: Rc<D1Migrations> = Rc::new(D1Migrations::new("d1"));
         }
         let app = bindings.d1("d1", "DB")?.finish();
+        let app = crate::runtime::database::logical_d1::configure(app, &env)?;
         MIGRATIONS.with(Rc::clone).fetch(app, request, env).await?
     };
     #[cfg(not(feature = "d1-database"))]
