@@ -177,13 +177,23 @@ async fn search_reports(Json(text): Json<String>) -> laravel::Result<Json<Vec<Re
     ))
 }
 
-async fn ordered_incidents() -> laravel::Result<Json<Vec<Incident>>> {
-    Ok(Json(
-        Incident::query()
-            .order_by(Incident::id.desc())
-            .get()
-            .await?,
-    ))
+async fn ordered_reports() -> laravel::Result<Json<Vec<Report>>> {
+    let reports = Report::query()
+        .filter(Report::priority.ge(2))
+        .order_by(Report::title.asc())
+        .order_by(Report::priority.desc())
+        .order_by(Report::id.asc())
+        .get()
+        .await?;
+    Ok(Json(reports))
+}
+
+async fn priorities() -> laravel::Result<Json<Vec<Report>>> {
+    let reports = Report::query()
+        .order_by(Report::priority.desc())
+        .get()
+        .await?;
+    Ok(Json(reports))
 }
 
 async fn duplicate_columns() -> laravel::Result<String> {
@@ -212,7 +222,8 @@ fn configure() -> ApplicationBuilder {
                 router.get("/reports/selected", selected_reports);
                 router.get("/reports/table", table_reports);
                 router.post("/reports/search", search_reports);
-                router.get("/ordered-incidents", ordered_incidents);
+                router.get("/reports/ordered", ordered_reports);
+                router.get("/reports/priorities", priorities);
                 router.get("/incidents/{id}", show_incident);
                 router.post("/incidents/{id}", store_incident);
                 for path in [

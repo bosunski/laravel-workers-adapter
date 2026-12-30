@@ -300,7 +300,7 @@ impl LogicalTable {
                 return self.scan(&scan).await;
             }
             return Err(binding_error(
-                "Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups and simple model filters",
+                "Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups and filtered or ordered reads",
             ));
         };
         let key = operation.key();
@@ -366,7 +366,7 @@ impl LogicalTable {
         Ok(())
     }
 
-    async fn scan(&self, statement: &SqliteStatement) -> Result<SqliteResponse, DatabaseError> {
+    async fn scan(&self, scan: &read::Scan) -> Result<SqliteResponse, DatabaseError> {
         let (first, rest) = self
             .shards
             .split_first()
@@ -381,7 +381,7 @@ impl LogicalTable {
         let schema = validated_schema(first.query.database(), &self.topology)
             .await
             .map_err(binding_error)?;
-        let mut result = first.read_models(statement).await?;
+        let mut result = first.read_models(&scan.statement).await?;
         for shard in rest {
             let database = shard.query.database();
             if verified_owner(database, &shard.identity).await? != owner {
@@ -394,7 +394,7 @@ impl LogicalTable {
                 return Err(binding_error("D1 shard table definitions differ"));
             }
 
-            let response = shard.read_models(statement).await?;
+            let response = shard.read_models(&scan.statement).await?;
             if result.columns != response.columns {
                 return Err(binding_error("D1 shard result columns differ"));
             }
@@ -415,6 +415,8 @@ impl LogicalTable {
                 return Err(binding_error("The same ID exists on multiple D1 shards"));
             }
         }
+
+        scan.sort(&mut result, key, &schema)?;
 
         // Do not return an obsolete prefix if another deployment expanded during the read.
         self.verify_layout().await?;

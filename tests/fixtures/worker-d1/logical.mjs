@@ -190,13 +190,48 @@ test('text searches bind SQL punctuation and escape LIKE wildcards', async t => 
     }
 });
 
-test('an ordered model query remains unsupported', async t => {
+async function reportResponse(app, path) {
+    const response = await app.get('/api/reports/' + path);
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+}
+
+test('global ordering matches a single database for mixed directions, ties and nulls', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    for (const app of [ordinary, sharded]) {
+        const rows = await reportResponse(app, 'ordered');
+
+        assert.deepEqual(rows, [reports[4], reports[2], reports[3], reports[0], reports[1]]);
+    }
+});
+
+test('sorting by a numeric model column compares numbers and breaks ties by ID', async t => {
+    const { sharded } = await reportApps(t);
+
+    const rows = await reportResponse(sharded, 'priorities');
+
+    assert.deepEqual(rows, [reports[4], reports[1], reports[3], reports[2], reports[0], reports[5]]);
+});
+
+test('concurrent ordered reads return the complete global order after restart', async t => {
+    const { sharded } = await reportApps(t);
+    await sharded.update(revision(expanded, 1));
+
+    const results = await coldBurst(() => sharded.get('/api/reports/ordered'));
+
+    assert.deepEqual(results, Array(16).fill([reports[4], reports[2], reports[3], reports[0], reports[1]]));
+});
+
+test('ordering fails on explicit collations instead of silently changing text order', async t => {
     const app = await start(t);
-    assert.equal((await app.insert('incident-40')).status, 200);
+    assert.deepEqual(await allIncidents(app), []);
+    const { DB_01, DB_02 } = await app.env();
+    for (const db of [DB_01, DB_02]) {
+        await db.prepare('ALTER TABLE incidents ADD COLUMN title TEXT COLLATE NOCASE').run();
+        await db.prepare('ALTER TABLE incidents ADD COLUMN priority INTEGER').run();
+    }
 
-    const response = await app.get('/api/ordered-incidents');
-
-    assert.equal(response.status, 500);
+    assert.equal((await app.get('/api/reports/ordered')).status, 500);
 });
 
 for (const [problem, sql] of [
@@ -836,9 +871,13 @@ test('a rollback before registration still detects an owner on a configured data
 });
 
 async function coldBurst(request) {
-    const responses = await Promise.all(Array.from({ length: 16 }, (_, index) => request(index)));
-    assert.deepEqual(responses.map(response => response.status), Array(16).fill(200));
-    return Promise.all(responses.map(response => response.json()));
+    // Consume each workerd response while its request is live, even when
+    // other requests in the burst are still initializing their connections.
+    return Promise.all(Array.from({ length: 16 }, async (_, index) => {
+        const response = await request(index);
+        assert.equal(response.status, 200);
+        return response.json();
+    }));
 }
 
 function revision(config, number) {

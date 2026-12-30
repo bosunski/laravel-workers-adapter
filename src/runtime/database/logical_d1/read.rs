@@ -1,13 +1,126 @@
-use std::collections::BTreeSet;
+use std::{cmp::Ordering, collections::BTreeSet};
 
-use super::{SqliteCell, SqliteStatement, Topology, column_name};
+use super::{
+    DatabaseError, SqliteCell, SqliteResponse, SqliteStatement, Topology, binding_error,
+    column_name,
+};
+
+pub(super) struct Scan {
+    pub(super) statement: SqliteStatement,
+    order: Vec<Order>,
+}
+
+struct Order {
+    column: String,
+    descending: bool,
+}
+
+impl Scan {
+    pub(super) fn sort(
+        &self,
+        result: &mut SqliteResponse,
+        key: usize,
+        schema: &str,
+    ) -> Result<(), DatabaseError> {
+        if self.order.is_empty() {
+            return Ok(());
+        }
+
+        // D1 returns values but no column collation. Never silently apply
+        // binary order to a table that declares its own collating sequence.
+        if schema
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .any(|word| word.eq_ignore_ascii_case("collate"))
+        {
+            return Err(binding_error(
+                "Sharded D1 ordering requires default SQLite collations",
+            ));
+        }
+        let mut terms = Vec::new();
+        for order in &self.order {
+            let index = result
+                .columns
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(&order.column))
+                .ok_or_else(|| binding_error("Sharded D1 ordering requires selected columns"))?;
+            terms.push((index, order.descending));
+        }
+        if !terms.iter().any(|(index, _)| *index == key) {
+            terms.push((key, false));
+        }
+
+        for row in &result.rows {
+            for &(index, _) in &terms {
+                match row.get(index) {
+                    None => return Err(binding_error("Missing D1 order value")),
+                    Some(SqliteCell::Real(n))
+                        if !n.is_finite() || n.abs() >= 9_007_199_254_740_992.0 =>
+                    {
+                        return Err(binding_error(
+                            "D1 order value exceeds safe numeric precision",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        result.rows.sort_unstable_by(|left, right| {
+            for &(index, descending) in &terms {
+                let order = compare(&left[index], &right[index]);
+                if !order.is_eq() {
+                    return if descending { order.reverse() } else { order };
+                }
+            }
+            Ordering::Equal
+        });
+        Ok(())
+    }
+}
+
+// SQLite compares storage classes in NULL, numeric, text, blob order.
+// The Worker binding only decodes safe JS integers as Integer.
+fn compare(left: &SqliteCell, right: &SqliteCell) -> Ordering {
+    use SqliteCell::{Blob, Integer, Null, Real, Text};
+
+    match (left, right) {
+        (Null, Null) => Ordering::Equal,
+        (Null, _) => Ordering::Less,
+        (_, Null) => Ordering::Greater,
+        (Blob(a), Blob(b)) => a.cmp(b),
+        (Blob(_), _) => Ordering::Greater,
+        (_, Blob(_)) => Ordering::Less,
+        (Text(a), Text(b)) => a.cmp(b),
+        (Text(_), _) => Ordering::Greater,
+        (_, Text(_)) => Ordering::Less,
+        (Integer(a), Integer(b)) => a.cmp(b),
+        (Real(a), Real(b)) => a.total_cmp(b),
+        (Integer(a), Real(b)) => (*a as f64).total_cmp(b),
+        (Real(a), Integer(b)) => a.total_cmp(&(*b as f64)),
+    }
+}
+
+fn order_by(input: &str, prefix: &str) -> Option<Vec<Order>> {
+    input
+        .split(", ")
+        .map(|term| {
+            let (field, direction) = term.split_once(' ')?;
+            let column = column_name(field.strip_prefix(prefix).unwrap_or(field))?;
+            let descending = match direction {
+                "asc" => false,
+                "desc" => true,
+                _ => return None,
+            };
+            Some(Order {
+                column: column.to_owned(),
+                descending,
+            })
+        })
+        .collect()
+}
 
 // Recognize the builder's model or table projection and bound predicates.
 // D1 evaluates the expression, including SQLite's precedence and NULL handling.
-pub(super) fn model_scan(
-    topology: &Topology,
-    statement: SqliteStatement,
-) -> Option<SqliteStatement> {
+pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Option<Scan> {
     let source = format!(" from `{}`", topology.table);
     let (fields, tail) = statement.sql.strip_prefix("select ")?.split_once(&source)?;
     let prefix = format!("`{}`.", topology.table);
@@ -26,6 +139,10 @@ pub(super) fn model_scan(
         }
     }
 
+    let (tail, order) = match tail.split_once(" order by ") {
+        Some((tail, terms)) => (tail, order_by(terms, &prefix)?),
+        None => (tail, Vec::new()),
+    };
     let mut sql = format!("select {fields}{source}");
     if !tail.is_empty() {
         let predicate = tail.strip_prefix(" where ")?;
@@ -39,9 +156,12 @@ pub(super) fn model_scan(
     } else if !statement.bindings.is_empty() {
         return None;
     }
-    Some(SqliteStatement {
-        sql,
-        bindings: statement.bindings,
+    Some(Scan {
+        statement: SqliteStatement {
+            sql,
+            bindings: statement.bindings,
+        },
+        order,
     })
 }
 
