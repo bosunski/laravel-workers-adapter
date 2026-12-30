@@ -1,8 +1,9 @@
-use std::{cell::Cell, collections::BTreeMap, time::Duration};
+use std::{cell::RefCell, collections::BTreeMap, time::Duration};
 
 use futures_util::lock::{Mutex, MutexGuard};
 use laravel::{Application, foundation::ApplicationBuilder};
 use serde::{Deserialize, Serialize};
+use wasm_bindgen::JsValue;
 use worker::{D1Database, Env, Error, HttpRequest, Response};
 
 use super::D1Migrations;
@@ -101,7 +102,7 @@ pub(super) struct ShardMarker {
 /// Keep one router per isolate and a dedicated directory database.
 pub struct ShardedD1 {
     directory: &'static str,
-    directory_ready: Cell<bool>,
+    ready_directory: RefCell<Option<JsValue>>,
     shards: Vec<(&'static str, Mutex<D1Migrations>)>,
 }
 
@@ -109,7 +110,7 @@ impl ShardedD1 {
     pub fn new(directory: &'static str, bindings: &[&'static str]) -> Self {
         Self {
             directory,
-            directory_ready: Cell::new(false),
+            ready_directory: RefCell::new(None),
             shards: bindings
                 .iter()
                 .map(|&binding| (binding, Mutex::new(D1Migrations::new("d1"))))
@@ -412,7 +413,7 @@ impl ShardedD1 {
 
     async fn directory(&self, env: &Env) -> Result<D1Database> {
         let directory = Self::bound_database(env, self.directory)?;
-        if !self.directory_ready.get() {
+        if self.ready_directory.borrow().as_ref() != Some(directory.as_ref()) {
             Self::check_unowned(&directory).await?;
             directory
                 .batch(vec![
@@ -437,7 +438,8 @@ impl ShardedD1 {
                     ),
                 ])
                 .await?;
-            self.directory_ready.set(true);
+            self.ready_directory
+                .replace(Some(directory.as_ref().clone()));
         }
         Ok(directory)
     }

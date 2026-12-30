@@ -41,7 +41,7 @@ async function start(t, config = initial) {
     return {
         update: config => server.update(options(t, config)),
         env: () => server.getWorker(initial.name).getEnv(),
-        get: path => server.fetch(origin + path),
+        get: (path, options) => server.fetch(origin + path, options),
         post: (path, options = {}) => server.fetch(origin + path, { ...options, method: 'POST' }),
         insert: id => server.fetch(origin + '/api/incidents/' + id, { method: 'POST' }),
         find: id => server.fetch(origin + '/api/incidents/' + id),
@@ -450,8 +450,8 @@ function partitionsOnly() {
     return config;
 }
 
-async function assignedPartition(t) {
-    const app = await start(t, partitionsOnly());
+async function assignedPartition(t, config = partitionsOnly()) {
+    const app = await start(t, config);
     assert.equal((await app.post('/test/register/DB_01')).status, 204);
     assert.equal((await app.post('/test/create/acme')).status, 204);
     const write = await app.post('/api/shards/expanded/acme', {
@@ -641,11 +641,11 @@ function tenantDirectory(config) {
     return rebound;
 }
 
-async function tenantSnapshot(app) {
-    const env = await app.env();
+async function tenantSnapshot(app, binding = 'DIRECTORY') {
+    const db = (await app.env())[binding];
     return {
-        schema: await env.DIRECTORY.prepare('SELECT name, sql FROM sqlite_schema ORDER BY name').raw(),
-        labels: await env.DIRECTORY.prepare('SELECT key, value FROM labels').raw(),
+        schema: await db.prepare('SELECT name, sql FROM sqlite_schema ORDER BY name').raw(),
+        labels: await db.prepare('SELECT key, value FROM labels').raw(),
     };
 }
 
@@ -670,4 +670,53 @@ test('logical routing rejects an owned directory with unrelated fresh data bindi
 
     assert.equal((await app.insert('incident-40')).status, 500);
     assert.deepEqual(await tenantSnapshot(app), before);
+});
+
+function warmLogicalApp(t) {
+    return start(t, { ...expanded, main: 'rebind.mjs', vars: initial.vars });
+}
+
+test('warm expansion publishes and migrates a third binding before routing writes', async t => {
+    const app = await warmLogicalApp(t);
+    assert.equal((await app.insert('incident-40')).status, 200);
+
+    const headers = { 'x-test-topology': JSON.stringify(expanded.vars.D1_TABLE_SHARDS) };
+    assert.equal((await app.post('/api/incidents/incident-45', { headers })).status, 200);
+
+    const env = await app.env();
+    const layout = await env.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards');
+    assert.deepEqual(JSON.parse(layout).published_sizes, [2, 3]);
+    assert.deepEqual(await ids(env.DB_03), [['incident-45']]);
+    assert.deepEqual(await (await app.get('/api/incidents/incident-40', { headers })).json(), { id: 'incident-40' });
+});
+
+test('warm logical routing rejects a replacement directory under the same name', async t => {
+    const app = await warmLogicalApp(t);
+    assert.equal((await app.insert('incident-40')).status, 200);
+    const env = await app.env();
+    await env.DB_03.prepare('CREATE TABLE _laravel_d1_record_placements (connection TEXT, record_key TEXT, binding TEXT, PRIMARY KEY(connection, record_key))').run();
+
+    const headers = { 'x-test-directory': 'DB_03' };
+    assert.equal((await app.get('/api/incidents/incident-40', { headers })).status, 500);
+    assert.deepEqual(await env.DB_03.prepare('SELECT * FROM _laravel_d1_record_placements').raw(), []);
+    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
+});
+
+test('warm logical routing rejects a replacement data binding under the same name', async t => {
+    const app = await warmLogicalApp(t);
+    assert.equal((await app.insert('incident-40')).status, 200);
+    assert.equal((await app.insert('incident-41')).status, 200);
+
+    const headers = { 'x-test-db_01': 'DB_03' };
+    assert.equal((await app.get('/api/incidents/incident-41', { headers })).status, 500);
+    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
+});
+
+test('warm registration checks a changed directory before writing tenant metadata', async t => {
+    const app = await assignedPartition(t, { ...partitionsOnly(), main: 'rebind.mjs' });
+    const before = await tenantSnapshot(app, 'DB_01');
+
+    const headers = { 'x-test-directory': 'DB_01' };
+    assert.equal((await app.post('/test/register/DB_02', { headers })).status, 409);
+    assert.deepEqual(await tenantSnapshot(app, 'DB_01'), before);
 });

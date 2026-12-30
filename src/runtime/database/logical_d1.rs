@@ -14,6 +14,7 @@ use laravel::{
     foundation::ApplicationBuilder,
 };
 use serde::Deserialize;
+use wasm_bindgen::JsValue;
 use worker::{
     D1Database, Env, Error,
     send::{SendFuture, SendWrapper},
@@ -24,7 +25,7 @@ use super::{
     sharded_d1::{ShardMarker, ShardedD1, initialization_guard},
 };
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Topology {
     connection: String,
@@ -34,8 +35,16 @@ struct Topology {
     bindings: Vec<String>,
 }
 
+// A binding-only deployment can reuse an isolate. Compare JS object identities
+// as well as names, and never use a cached handle to issue database requests.
+struct Initialized {
+    topology: Topology,
+    bindings: Vec<JsValue>,
+    layout: Layout,
+}
+
 thread_local! {
-    static INITIALIZED: Rc<Mutex<Option<Layout>>> = Rc::new(Mutex::new(None));
+    static INITIALIZED: Rc<Mutex<Option<Initialized>>> = Rc::new(Mutex::new(None));
 }
 
 pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<ApplicationBuilder> {
@@ -69,21 +78,34 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
                 .map(|name| env.d1(name).map(D1Sqlite::new))
                 .collect::<worker::Result<Vec<_>>>()
                 .map_err(binding_error)?;
-            let directory = Directory::new(
-                env.d1(&topology.directory).map_err(binding_error)?,
-                topology.connection.clone(),
-            );
+            let directory = env.d1(&topology.directory).map_err(binding_error)?;
+            let mut bindings = vec![
+                JsValue::from(env.d1("DB").map_err(binding_error)?),
+                directory.as_ref().clone(),
+            ];
+            bindings.extend(databases.iter().map(|db| db.database().as_ref().clone()));
+
+            let directory = Directory::new(directory, topology.connection.clone());
             let cache = INITIALIZED.with(Rc::clone);
             let mut cached = initialization_guard(&cache).await.map_err(binding_error)?;
-            let layout = match cached.as_ref() {
-                Some(layout) => layout,
-                None => {
+            let active = match cached.as_ref() {
+                Some(active) if active.topology == topology && active.bindings == bindings => {
+                    active
+                }
+                _ => {
+                    *cached = None;
                     ShardedD1::protect_default(&env)
                         .await
                         .map_err(binding_error)?;
-                    cached.insert(prepare_shards(&app, &directory, &topology, &databases).await?)
+                    let layout = prepare_shards(&app, &directory, &topology, &databases).await?;
+                    cached.insert(Initialized {
+                        topology: topology.clone(),
+                        bindings,
+                        layout,
+                    })
                 }
             };
+            let layout = &active.layout;
             let shards = databases
                 .into_iter()
                 .zip(&layout.shards)
