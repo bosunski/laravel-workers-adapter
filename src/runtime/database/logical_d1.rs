@@ -296,7 +296,9 @@ impl LogicalTable {
         mut statement: SqliteStatement,
         returns_rows: bool,
     ) -> Result<SqliteResponse, DatabaseError> {
-        if !returns_rows && statement.sql.starts_with("update ") {
+        if !returns_rows
+            && (statement.sql.starts_with("update ") || statement.sql.starts_with("delete "))
+        {
             return self.write(statement).await;
         }
 
@@ -305,7 +307,7 @@ impl LogicalTable {
                 return self.scan(&scan).await;
             }
             return Err(binding_error(
-                "Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups and updates, filtered or ordered reads and counts",
+                "Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups, updates and deletes, filtered or ordered reads and counts",
             ));
         };
         let key = operation.key();

@@ -300,6 +300,38 @@ async fn broad_update() -> laravel::Result<Json<u64>> {
     Ok(Json(changed))
 }
 
+async fn delete_report(Path(id): Path<String>) -> laravel::Result<Json<Option<Report>>> {
+    let report = Report::find_or_fail(id.clone()).await?;
+    report.delete().await?;
+    Ok(Json(Report::find(id).await?))
+}
+
+async fn delete_selected(Path(id): Path<String>) -> laravel::Result<Json<u64>> {
+    let deleted = Report::query().filter(Report::id.eq(id)).delete().await?;
+    Ok(Json(deleted))
+}
+
+async fn delete_table(Path(id): Path<String>) -> laravel::Result<Json<u64>> {
+    let deleted = connection("incident_store")?
+        .table("incidents")
+        .filter(col("id").eq(id))
+        .delete()
+        .await?;
+    Ok(Json(deleted))
+}
+
+async fn broad_delete() -> laravel::Result<Json<u64>> {
+    Ok(Json(Report::query().delete().await?))
+}
+
+async fn multiple_delete() -> laravel::Result<Json<u64>> {
+    let deleted = Report::query()
+        .filter(Report::id.eq("incident-40") | Report::id.eq("incident-45"))
+        .delete()
+        .await?;
+    Ok(Json(deleted))
+}
+
 async fn duplicate_columns() -> laravel::Result<String> {
     let result = connection("incident_store")?
         .query("insert into `incidents` (`ID`, `id`) values (?, ?)")
@@ -339,6 +371,11 @@ fn configure() -> ApplicationBuilder {
                 router.post("/reports/update-table/{id}", update_table);
                 router.post("/reports/move-key", move_key);
                 router.post("/reports/broad-update", broad_update);
+                router.post("/reports/delete/{id}", delete_report);
+                router.post("/reports/delete-selected/{id}", delete_selected);
+                router.post("/reports/delete-table/{id}", delete_table);
+                router.post("/reports/broad-delete", broad_delete);
+                router.post("/reports/multiple-delete", multiple_delete);
                 router.get("/incidents/{id}", show_incident);
                 router.post("/incidents/{id}", store_incident);
                 for path in [

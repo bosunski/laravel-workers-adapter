@@ -193,6 +193,58 @@ The starter uses cookie sessions on Workers. For database sessions, include
 Laravel’s sessions table in the catalog and add `.database_sessions("d1")`
 after `.d1("d1", "DB")?` in a [custom entry](#customize-the-worker-entry).
 
+#### Logical D1 tables (experimental)
+
+The starter can map one named Laravel connection to a table spread across
+multiple D1 databases. Give the model and its migration the same connection
+name. Configure `D1_TABLE_SHARDS` as an object in Wrangler's `vars`, for example
+
+```json
+{
+    "connection": "post_store",
+    "table": "posts",
+    "key": "id",
+    "directory": "DIRECTORY",
+    "bindings": ["DB_01", "DB_02"]
+}
+```
+
+Keep the primary `DB` binding. Use a dedicated directory and at least two
+separate data databases. Append new bindings in order and retain the original
+databases. Expansion leaves existing rows in place. Use identical table
+definitions, a single binary text primary key and no triggers.
+
+```rust
+let page = Post::query()
+    .filter(Post::priority.ge(2))
+    .order_by(Post::priority.desc())
+    .order_by(Post::id.asc())
+    .paginate(20)
+    .await?;
+```
+
+- `all()` and filtered reads buffer matches across shards. Select the key
+  and any sort columns. Supported filters include grouped comparisons,
+  null checks, `IN`, ranges and text searches. Joins, grouping and arbitrary
+  expressions are unsupported. Ordinary `count()` reads matching keys to
+  detect duplicate IDs.
+- Ordering and pagination require default SQLite collations and numeric
+  sort values within JavaScript's safe range. Limits and offsets apply
+  globally. The key breaks ties and supplies a default page order. For
+  `cursor_paginate()`, use a unique order of non-null columns including the
+  key. Laravel builds the cursor from the query's order.
+- Insert one explicit text ID at a time. Updates and deletes require one
+  exact key equality and check all shards before writing once. Updates accept
+  bound non-key assignments and abort on conflicts. Deletes retain existing
+  placements for reuse. Mutating inbound foreign-key actions for the requested
+  operation are rejected. Secondary uniqueness and foreign keys are local to
+  each database.
+
+There is no cross-shard transaction or snapshot. Separate statements can
+observe different data, including the count and page reads in `paginate()`.
+Keep schema changes separate from writes. Scans, updates and deletes require
+the complete published layout, even when a point lookup can still succeed.
+
 ### Durable Objects with HTTP and RPC
 
 Enable `do-database`. First setup with this feature also adds

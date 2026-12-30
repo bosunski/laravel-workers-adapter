@@ -466,6 +466,109 @@ test('a partial deployment refuses a keyed update even for a visible record', as
     assert.deepEqual(await DB_01.prepare('SELECT priority FROM incidents').raw(), [[2]]);
 });
 
+test('model deletion removes only the requested row and preserves routing on reinsertion', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    for (const app of [ordinary, sharded]) {
+        assert.equal(await reportWrite(app, 'delete/incident-40'), null);
+        assert.deepEqual(await allIncidents(app, '/api/reports/priorities'), reports.slice(1));
+
+        assert.equal((await app.insert('incident-40')).status, 200);
+        assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
+    }
+    const { DB_01, DB_03 } = await sharded.env();
+    assert.deepEqual(await ids(DB_01), [['incident-40']]);
+    assert.deepEqual(await ids(DB_03), [['incident-45'], ['incident-46']]);
+});
+
+test('keyed model and table deletes return the affected count, including after a retry', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    const { DIRECTORY } = await sharded.env();
+    await DIRECTORY.prepare('DELETE FROM _laravel_d1_record_placements').run();
+
+    for (const app of [ordinary, sharded]) {
+        assert.equal(await reportWrite(app, 'delete-selected/incident-40'), 1);
+        assert.equal(await reportWrite(app, 'delete-selected/incident-40'), 0);
+        assert.equal(await reportWrite(app, 'delete-table/incident-45'), 1);
+        assert.equal(await reportWrite(app, 'delete-table/incident-45'), 0);
+
+        assert.deepEqual(await allIncidents(app, '/api/reports/priorities'), [
+            reports[1], reports[3], reports[4], reports[5],
+        ]);
+    }
+});
+
+for (const path of ['broad-delete', 'multiple-delete']) {
+    test('rejects ' + path + ' without deleting from any shard', async t => {
+        const { sharded } = await reportApps(t);
+
+        const response = await sharded.post('/api/reports/' + path);
+
+        assert.equal(response.status, 500);
+        assert.deepEqual(await allIncidents(sharded, '/api/reports/priorities'), reports);
+    });
+}
+
+test('ambiguous deletes leave both copies intact', async t => {
+    const { sharded } = await reportApps(t);
+    const { DB_01, DB_03 } = await sharded.env();
+    await DB_03.prepare("INSERT INTO incidents (id) VALUES ('incident-40')").run();
+
+    const response = await sharded.post('/api/reports/delete/incident-40');
+
+    assert.equal(response.status, 500);
+    assert.deepEqual(await ids(DB_01), [['incident-40']]);
+    assert.deepEqual(await ids(DB_03), [['incident-40'], ['incident-45'], ['incident-46']]);
+});
+
+for (const action of ['CASCADE', 'SET NULL', 'SET DEFAULT']) {
+    test('a delete rejects an inbound ON DELETE ' + action + ' before touching the parent', async t => {
+        const { sharded } = await reportApps(t);
+        const { DB_01 } = await sharded.env();
+        await DB_01.batch([
+            DB_01.prepare('CREATE TABLE links (parent TEXT REFERENCES incidents(id) ON DELETE ' + action + ')'),
+            DB_01.prepare("INSERT INTO links VALUES ('incident-40')"),
+        ]);
+
+        const response = await sharded.post('/api/reports/delete-table/incident-40');
+
+        assert.equal(response.status, 500);
+        assert.deepEqual(await ids(DB_01), [['incident-40']]);
+        assert.deepEqual(await DB_01.prepare('SELECT parent FROM links').raw(), [['incident-40']]);
+    });
+}
+
+test('delete compares text keys byte for byte even if the column defaults to NOCASE', async t => {
+    const app = await start(t);
+    assert.deepEqual(await allIncidents(app), []);
+    const { DB_01, DB_02 } = await app.env();
+    for (const db of [DB_01, DB_02]) {
+        await db.batch([
+            db.prepare('DROP TABLE incidents'),
+            db.prepare('CREATE TABLE incidents (id TEXT COLLATE NOCASE, PRIMARY KEY (id COLLATE BINARY))'),
+        ]);
+    }
+    await DB_01.prepare("INSERT INTO incidents VALUES ('incident-40'), ('INCIDENT-40')").run();
+
+    assert.equal(await reportWrite(app, 'delete-table/incident-40'), 1);
+    assert.deepEqual(await ids(DB_01), [['INCIDENT-40']]);
+});
+
+test('deleting an unmapped legacy row permits exactly one reinsertion after expansion', async t => {
+    const { sharded } = await reportApps(t);
+    const { DIRECTORY, DB_01, DB_03 } = await sharded.env();
+    await DIRECTORY.prepare("DELETE FROM _laravel_d1_record_placements WHERE record_key = 'incident-40'").run();
+
+    assert.equal(await reportWrite(sharded, 'delete-selected/incident-40'), 1);
+    assert.deepEqual(await ids(DB_01), []);
+    assert.equal(await (await sharded.find('incident-40')).json(), null);
+
+    assert.equal((await sharded.insert('incident-40')).status, 200);
+    assert.equal((await sharded.insert('incident-40')).status, 500);
+    assert.deepEqual(await ids(DB_01), []);
+    assert.deepEqual(await ids(DB_03), [['incident-40'], ['incident-45'], ['incident-46']]);
+    assert.deepEqual(await (await sharded.find('incident-40')).json(), { id: 'incident-40' });
+});
+
 for (const [problem, sql] of [
     ['duplicate ID', "INSERT INTO incidents VALUES ('incident-40')"],
     ['inconsistent schema on an empty shard', 'ALTER TABLE incidents ADD COLUMN extra TEXT'],

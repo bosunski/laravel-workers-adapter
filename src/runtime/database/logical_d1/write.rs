@@ -36,21 +36,27 @@ impl LogicalTable {
             ));
         }
 
-        let assignments = change
-            .strip_prefix(&format!("update `{table}` set "))
-            .ok_or_else(|| binding_error("Unsupported sharded D1 update"))?;
-        validate_assignments(assignments, values.len(), column)?;
-        // Override any schema-level REPLACE policy so a unique conflict
-        // cannot delete another row as a side effect of this update.
-        statement.sql = format!(
-            "update or abort `{table}` set {assignments} where `{column}` COLLATE BINARY = ?"
-        );
+        let deleting = change == format!("delete from `{table}`") && values.is_empty();
+        let action = if deleting {
+            // Keep the placement. Reinserting an ID after expansion must
+            // still agree with requests using the earlier layout.
+            change.to_owned()
+        } else {
+            let assignments = change
+                .strip_prefix(&format!("update `{table}` set "))
+                .ok_or_else(|| binding_error("Unsupported sharded D1 write"))?;
+            validate_assignments(assignments, values.len(), column)?;
+            // Override a schema-level REPLACE policy so a unique conflict
+            // cannot delete another row as a side effect of this update.
+            format!("update or abort `{table}` set {assignments}")
+        };
+        statement.sql = format!("{action} where `{column}` COLLATE BINARY = ?");
 
-        let target = self.write_target(key).await?;
+        let target = self.write_target(key, deleting).await?;
         target.query.execute(statement).await
     }
 
-    async fn write_target(&self, key: &str) -> Result<&Shard, DatabaseError> {
+    async fn write_target(&self, key: &str, deleting: bool) -> Result<&Shard, DatabaseError> {
         let schema = self.validate_shards().await?;
         let target = match self.directory.lookup(key).await.map_err(binding_error)? {
             Some(binding) => self.binding(&binding)?,
@@ -81,16 +87,20 @@ impl LogicalTable {
                 "SELECT 1 AS unsafe_action FROM sqlite_schema AS child
                  JOIN pragma_foreign_key_list(child.name) AS fk
                  WHERE child.type = 'table' AND fk.[table] = ?1 COLLATE NOCASE
-                   AND fk.on_update NOT IN ('NO ACTION', 'RESTRICT') LIMIT 1",
+                   AND CASE WHEN ?2 THEN fk.on_delete ELSE fk.on_update END
+                       NOT IN ('NO ACTION', 'RESTRICT') LIMIT 1",
             )
-            .bind(&[self.topology.table.as_str().into()])
+            .bind(&[
+                self.topology.table.as_str().into(),
+                i32::from(deleting).into(),
+            ])
             .map_err(binding_error)?
             .first::<u32>(Some("unsafe_action"))
             .await
             .map_err(binding_error)?;
         if cascade.is_some() {
             return Err(binding_error(
-                "Sharded D1 updates cannot cascade to other rows",
+                "Sharded D1 writes cannot cascade to other rows",
             ));
         }
         Ok(target)
