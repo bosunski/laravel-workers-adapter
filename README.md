@@ -226,8 +226,13 @@ let page = Post::query()
 - `all()` and filtered reads buffer matches across shards. Select the key
   and any sort columns. Supported filters include grouped comparisons,
   null checks, `IN`, ranges and text searches. Joins, grouping and arbitrary
-  expressions are unsupported. Ordinary `count()` reads matching keys to
-  detect duplicate IDs.
+  expressions are unsupported. Full reads reject duplicate matching IDs.
+- `count()` sums one aggregate row per shard, then applies any offset and
+  limit once. D1 still checks matching keys for invalid types. Counts and
+  paginator totals include every physical match, so duplicate IDs introduced
+  outside the adapter can inflate them. A scalar count cannot detect those
+  duplicates. Use an unfiltered full read to check uniqueness across shards
+  when the table fits in memory.
 - Ordering and pagination require default SQLite collations and numeric
   sort values within JavaScript's safe range. Limits and offsets apply
   globally. The key breaks ties and supplies a default page order. For

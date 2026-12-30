@@ -246,12 +246,52 @@ test('model and table counts match one database including filtered and empty set
     }
 });
 
-test('counts reject duplicate keys', async t => {
+test('ordinary and limited counts return one scalar row per shard', async t => {
+    const { sharded } = await reportApps(t);
+    await sharded.update({ ...expanded, main: 'trace.mjs' });
+
+    const counts = await reportResponse(sharded, 'counts');
+    const window = await reportResponse(sharded, 'window');
+
+    assert.deepEqual(counts.data, [6, 4, 0, 3]);
+    assert.equal(window.data[0], 2);
+    assert.equal(counts.queries.length, 12);
+    const limited = window.queries.filter(query => query.sql.startsWith('select count(*)'));
+    assert.equal(limited.length, 3);
+    for (const query of [...counts.queries, ...limited]) {
+        assert.match(query.sql, /^select count\(\*\) as `aggregate`, /);
+        assert.doesNotMatch(query.sql, / limit | offset | order by /);
+        assert.equal(query.rows, 1);
+    }
+    assert.deepEqual(limited.map(query => query.binding), expanded.vars.D1_TABLE_SHARDS.bindings);
+    assert.ok(limited.every(query => query.sql.includes(' where ')));
+});
+
+test('count limits cap the global total and large offsets never wrap', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+
+    const counts = await reportResponse(sharded, 'window-counts');
+
+    assert.deepEqual(counts, await reportResponse(ordinary, 'window-counts'));
+    assert.deepEqual(counts, [2, 0, 2]);
+});
+
+test('counts reject non-text keys even beyond a limited window', async t => {
+    const { sharded } = await reportApps(t);
+    const { DB_03 } = await sharded.env();
+    await DB_03.prepare("INSERT INTO incidents (id, priority) VALUES (x'ABCD', 99)").run();
+
+    assert.equal((await sharded.get('/api/reports/counts')).status, 500);
+    assert.equal((await sharded.get('/api/reports/window')).status, 500);
+});
+
+test('counts reflect physical matches while full reads reject duplicate keys', async t => {
     const { sharded } = await reportApps(t);
     const { DB_03 } = await sharded.env();
     await DB_03.prepare("INSERT INTO incidents (id) VALUES ('incident-40')").run();
 
-    assert.equal((await sharded.get('/api/reports/counts')).status, 500);
+    assert.deepEqual(await reportResponse(sharded, 'counts'), [7, 4, 0, 3]);
+    assert.equal((await sharded.get('/api/incidents')).status, 500);
 
     await DB_03.prepare("DELETE FROM incidents WHERE id = 'incident-40'").run();
     assert.deepEqual(await reportResponse(sharded, 'counts'), [6, 4, 0, 3]);

@@ -8,13 +8,13 @@ use super::{
 pub(super) struct Scan {
     pub(super) statement: SqliteStatement,
     order: Vec<Order>,
-    count: bool,
+    pub(super) count: bool,
     window: Option<Window>,
 }
 
 struct Window {
-    offset: usize,
-    limit: usize,
+    offset: i64,
+    limit: i64,
 }
 
 impl Window {
@@ -25,7 +25,7 @@ impl Window {
         };
         // SQLite emits LIMIT -1 for an offset without a limit.
         let limit = if limit == "-1" {
-            usize::MAX
+            i64::MAX
         } else {
             page_size(limit)?
         };
@@ -33,19 +33,18 @@ impl Window {
     }
 
     fn apply(&self, rows: &mut Vec<Vec<SqliteCell>>) {
-        rows.drain(..self.offset.min(rows.len()));
-        rows.truncate(self.limit);
+        let offset = usize::try_from(self.offset).unwrap_or(usize::MAX);
+        rows.drain(..offset.min(rows.len()));
+        rows.truncate(usize::try_from(self.limit).unwrap_or(usize::MAX));
     }
 }
 
-// SQLite accepts signed 64-bit bounds. A larger-than-Wasm offset is past
-// the end of any in-memory result and must never wrap around to page one.
-fn page_size(input: &str) -> Option<usize> {
+// SQLite accepts signed 64-bit bounds, including on 32-bit Wasm.
+fn page_size(input: &str) -> Option<i64> {
     if !input.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let size = input.parse::<i64>().ok()?;
-    Some(usize::try_from(size).unwrap_or(usize::MAX))
+    input.parse().ok()
 }
 
 struct Order {
@@ -54,34 +53,10 @@ struct Order {
 }
 
 impl Scan {
-    pub(super) fn finish(
-        &self,
-        result: &mut SqliteResponse,
-        key: usize,
-        schema: &str,
-    ) -> Result<(), DatabaseError> {
-        if !self.order.is_empty() || self.window.is_some() {
-            self.sort(result, key, schema)?;
+    pub(super) fn validate_schema(&self, schema: &str) -> Result<(), DatabaseError> {
+        if self.order.is_empty() && self.window.is_none() {
+            return Ok(());
         }
-        if let Some(window) = &self.window {
-            window.apply(&mut result.rows);
-        }
-        if self.count {
-            // Count validated keys, so a duplicate on another shard cannot
-            // silently inflate the scalar returned to the builder.
-            let count = i64::try_from(result.rows.len()).map_err(binding_error)?;
-            result.columns = vec!["aggregate".into()];
-            result.rows = vec![vec![SqliteCell::Integer(count)]];
-        }
-        Ok(())
-    }
-
-    fn sort(
-        &self,
-        result: &mut SqliteResponse,
-        key: usize,
-        schema: &str,
-    ) -> Result<(), DatabaseError> {
         // D1 returns values but no column collation. Never silently apply
         // binary order to a table that declares its own collating sequence.
         if schema
@@ -92,6 +67,67 @@ impl Scan {
                 "Sharded D1 ordering requires default SQLite collations",
             ));
         }
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        &self,
+        result: &mut SqliteResponse,
+        model_key: &str,
+    ) -> Result<(), DatabaseError> {
+        let key = result
+            .columns
+            .iter()
+            .position(|name| name == model_key)
+            .ok_or_else(|| binding_error("D1 shard result is missing the model key"))?;
+        let mut ids = BTreeSet::new();
+        for row in &result.rows {
+            let Some(SqliteCell::Text(id)) = row.get(key) else {
+                return Err(binding_error("D1 shard returned a non-text model key"));
+            };
+            if !ids.insert(id) {
+                return Err(binding_error("The same ID exists on multiple D1 shards"));
+            }
+        }
+
+        if !self.order.is_empty() || self.window.is_some() {
+            self.sort(result, key)?;
+        }
+        if let Some(window) = &self.window {
+            window.apply(&mut result.rows);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn count_rows(
+        &self,
+        shards: &[super::Shard],
+    ) -> Result<SqliteResponse, DatabaseError> {
+        let mut total = 0i64;
+        for shard in shards {
+            let response = shard.read_models(&self.statement).await?;
+            let [row] = response.rows.as_slice() else {
+                return Err(binding_error("Expected a single count from each D1 shard"));
+            };
+            let [SqliteCell::Integer(count), SqliteCell::Integer(0)] = row.as_slice() else {
+                return Err(binding_error("Invalid D1 count or model data"));
+            };
+            total = total
+                .checked_add(*count)
+                .filter(|_| *count >= 0)
+                .ok_or_else(|| binding_error("D1 count out of range"))?;
+        }
+        if let Some(window) = &self.window {
+            total = (total - window.offset).clamp(0, window.limit);
+        }
+        Ok(SqliteResponse {
+            columns: vec!["aggregate".into()],
+            rows: vec![vec![SqliteCell::Integer(total)]],
+            ..SqliteResponse::default()
+        })
+    }
+
+    fn sort(&self, result: &mut SqliteResponse, key: usize) -> Result<(), DatabaseError> {
         let mut terms = Vec::new();
         for order in &self.order {
             let index = result
@@ -221,8 +257,20 @@ pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Opt
         Some(_) => return None,
         None => (tail, Vec::new()),
     };
-    let mut sql = if scalar {
-        format!("select {prefix}`{}`{source}", topology.key)
+    let count = scalar || limited_count.is_some();
+    let mut sql = if count {
+        // Ordering does not affect cardinality. Still resolve every sort column
+        // and reject unsafe numbers, as the equivalent ordered read would.
+        let mut invalid = format!("typeof({prefix}`{}`) <> 'text'", topology.key);
+        for term in &order {
+            let field = format!("{prefix}`{}`", term.column);
+            invalid.push_str(&format!(
+                " or (typeof({field}) in ('integer', 'real') and ({field} <= -9007199254740992 or {field} >= 9007199254740992))"
+            ));
+        }
+        format!(
+            "select count(*) as `aggregate`, count(case when {invalid} then 1 end) as `invalid`{source}"
+        )
     } else {
         format!("select {fields}{source}")
     };
@@ -244,7 +292,7 @@ pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Opt
             bindings: statement.bindings,
         },
         order,
-        count: scalar || limited_count.is_some(),
+        count,
         window,
     })
 }

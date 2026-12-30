@@ -216,6 +216,17 @@ async fn report_counts() -> laravel::Result<Json<[u64; 4]>> {
     Ok(Json([total, filtered, empty, table]))
 }
 
+async fn window_counts() -> laravel::Result<Json<[u64; 3]>> {
+    let capped = Report::query().offset(1).limit(2).count().await?;
+    let empty = Report::query()
+        .offset(4_294_967_296)
+        .limit(3)
+        .count()
+        .await?;
+    let tail = Report::query().offset(4).count().await?;
+    Ok(Json([capped, empty, tail]))
+}
+
 async fn report_page() -> laravel::Result<Json<laravel::pagination::Paginator<Report>>> {
     let page = Report::query()
         .filter(Report::priority.ge(2))
@@ -361,6 +372,7 @@ fn configure() -> ApplicationBuilder {
                 router.get("/reports/ordered", ordered_reports);
                 router.get("/reports/priorities", priorities);
                 router.get("/reports/counts", report_counts);
+                router.get("/reports/window-counts", window_counts);
                 router.get("/reports/page", report_page);
                 router.get("/reports/simple", simple_page);
                 router.get("/reports/default-page", default_page);

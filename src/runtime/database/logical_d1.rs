@@ -405,6 +405,20 @@ impl LogicalTable {
 
     async fn scan(&self, scan: &read::Scan) -> Result<SqliteResponse, DatabaseError> {
         let schema = self.validate_shards().await?;
+        scan.validate_schema(&schema)?;
+        let mut result = if scan.count {
+            scan.count_rows(&self.shards).await?
+        } else {
+            self.read_rows(scan).await?
+        };
+
+        // Do not return an obsolete prefix if another deployment expanded during the read.
+        self.verify_layout().await?;
+        result.rows_affected = result.rows.len() as u64;
+        Ok(result)
+    }
+
+    async fn read_rows(&self, scan: &read::Scan) -> Result<SqliteResponse, DatabaseError> {
         let mut result = self.shards[0].read_models(&scan.statement).await?;
         for shard in &self.shards[1..] {
             let response = shard.read_models(&scan.statement).await?;
@@ -414,26 +428,7 @@ impl LogicalTable {
             result.rows.extend(response.rows);
         }
 
-        let key = result
-            .columns
-            .iter()
-            .position(|name| name == &self.topology.key)
-            .ok_or_else(|| binding_error("D1 shard result is missing the model key"))?;
-        let mut ids = BTreeSet::new();
-        for row in &result.rows {
-            let Some(SqliteCell::Text(id)) = row.get(key) else {
-                return Err(binding_error("D1 shard returned a non-text model key"));
-            };
-            if !ids.insert(id) {
-                return Err(binding_error("The same ID exists on multiple D1 shards"));
-            }
-        }
-
-        scan.finish(&mut result, key, &schema)?;
-
-        // Do not return an obsolete prefix if another deployment expanded during the read.
-        self.verify_layout().await?;
-        result.rows_affected = result.rows.len() as u64;
+        scan.finish(&mut result, &self.topology.key)?;
         Ok(result)
     }
 
