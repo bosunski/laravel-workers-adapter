@@ -107,10 +107,18 @@ impl ShardedD1 {
         let directory = self.directory(env).await?;
         let migration = migrations.lock().await;
 
-        let shard = match Self::registered_shard(&directory, name).await? {
+        let owner = Self::directory_owner(&directory, "partitions").await?;
+        let registered = Self::registered_shard(&directory, name).await?;
+        let marker = Self::initialize_shard(
+            &database,
+            name,
+            &owner,
+            registered.as_ref().map(|shard| shard.identity.as_str()),
+        )
+        .await?;
+        let shard = match registered {
             Some(shard) => shard,
             None => {
-                let marker = Self::initialize_shard(&database, name).await?;
                 directory
                     .prepare(
                         "INSERT INTO _laravel_d1_shards (binding, identity)
@@ -281,37 +289,90 @@ impl ShardedD1 {
             .await?)
     }
 
+    // Each directory issues a stable, independent owner for each routing mode and table.
+    pub(super) async fn directory_owner(directory: &D1Database, scope: &str) -> Result<String> {
+        directory
+            .batch(vec![
+                directory.prepare(
+                    "CREATE TABLE IF NOT EXISTS _laravel_d1_owners (
+                        scope TEXT PRIMARY KEY NOT NULL,
+                        owner TEXT UNIQUE NOT NULL
+                    )",
+                ),
+                directory
+                    .prepare(
+                        "INSERT INTO _laravel_d1_owners (scope, owner)
+                         VALUES (?1, lower(hex(randomblob(16)))) ON CONFLICT(scope) DO NOTHING",
+                    )
+                    .bind(&[scope.into()])?,
+            ])
+            .await?;
+        directory
+            .prepare("SELECT owner FROM _laravel_d1_owners WHERE scope = ?1")
+            .bind(&[scope.into()])?
+            .first(Some("owner"))
+            .await?
+            .ok_or(ShardedD1Error::IdentityMismatch)
+    }
+
     pub(super) async fn initialize_shard(
         database: &D1Database,
         binding: &str,
+        owner: &str,
+        published: Option<&str>,
     ) -> Result<ShardMarker> {
-        // Mint the identity on the physical database so a retry after rebinding
-        // cannot copy an identity from one database to another.
-        database
+        let published = published.map_or(wasm_bindgen::JsValue::NULL, Into::into);
+
+        // Claim and mint in one transaction. A legacy marker may acquire an owner
+        // only through the directory that already recorded its physical identity.
+        let create_identity = database.prepare(
+            "CREATE TABLE IF NOT EXISTS _laravel_d1_identity (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                binding TEXT NOT NULL,
+                identity TEXT NOT NULL,
+                partition_key TEXT
+            )",
+        );
+        let create_owner = database.prepare(
+            "CREATE TABLE IF NOT EXISTS _laravel_d1_owner (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                owner TEXT NOT NULL
+            )",
+        );
+        let claim = database
             .prepare(
-                "CREATE TABLE IF NOT EXISTS _laravel_d1_identity (
-                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                    binding TEXT NOT NULL,
-                    identity TEXT NOT NULL,
-                    partition_key TEXT
-                )",
+                "INSERT INTO _laravel_d1_owner (singleton, owner)
+                 SELECT 1, ?1 WHERE EXISTS (
+                     SELECT 1 FROM _laravel_d1_identity WHERE binding = ?2 AND identity = ?3
+                 ) OR (?3 IS NULL AND NOT EXISTS (SELECT 1 FROM _laravel_d1_identity)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM sqlite_schema WHERE name NOT IN
+                         ('_laravel_d1_identity', '_laravel_d1_owner', '_cf_KV')
+                         AND name NOT LIKE 'sqlite_%'
+                     ))
+                 ON CONFLICT(singleton) DO NOTHING",
             )
-            .run()
-            .await?;
-        database
+            .bind(&[owner.into(), binding.into(), published.clone()])?;
+        let mint = database
             .prepare(
                 "INSERT INTO _laravel_d1_identity (singleton, binding, identity)
-                 SELECT 1, ?1, lower(hex(randomblob(16))) WHERE NOT EXISTS (
-                     SELECT 1 FROM sqlite_schema WHERE name NOT IN
-                     ('_laravel_d1_identity', '_cf_KV') AND name NOT LIKE 'sqlite_%'
-                 ) ON CONFLICT(singleton) DO NOTHING",
+                 SELECT 1, ?1, lower(hex(randomblob(16))) FROM _laravel_d1_owner
+                 WHERE owner = ?2 AND ?3 IS NULL ON CONFLICT(singleton) DO NOTHING",
             )
-            .bind(&[binding.into()])?
-            .run()
+            .bind(&[binding.into(), owner.into(), published.clone()])?;
+        database
+            .batch(vec![create_identity, create_owner, claim, mint])
             .await?;
-        Self::marker(database)
+
+        database
+            .prepare(
+                "SELECT binding, identity, partition_key FROM _laravel_d1_identity
+                 JOIN _laravel_d1_owner USING (singleton)
+                 WHERE owner = ?1 AND binding = ?2 AND (?3 IS NULL OR identity = ?3)",
+            )
+            .bind(&[owner.into(), binding.into(), published])?
+            .first(None)
             .await?
-            .filter(|marker| marker.binding == binding)
             .ok_or(ShardedD1Error::IdentityMismatch)
     }
 

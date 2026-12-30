@@ -47,6 +47,11 @@ run_worker_test() (
 cargo test --manifest-path tests/fixtures/worker-d1/Cargo.toml --test native_migrations
 
 run_worker_test tests/fixtures/worker-d1 8793
+(
+    cd tests/fixtures/worker-d1
+    node logical.mjs "$(command -v wrangler)"
+)
+
 run_worker_test tests/fixtures/worker-durable-objects 8794
 run_worker_test tests/fixtures/worker-workflows 8795
 

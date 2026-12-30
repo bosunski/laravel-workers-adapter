@@ -112,6 +112,7 @@ async fn prepare_shards(
     databases: &[D1Sqlite],
 ) -> laravel::Result<Layout> {
     directory.bootstrap().await.map_err(binding_error)?;
+    let owner = directory.owner(topology).await.map_err(binding_error)?;
     let ledger = app.resolve::<Migrations>().await?;
     let catalog = ledger.for_connection(&topology.connection, false);
     let manager = DatabaseManager::new(&app.config().database, &app.config().app.base_path);
@@ -128,19 +129,23 @@ async fn prepare_shards(
             ),
         };
         let published_count = layout.shards.len();
-        for (database, name) in databases
-            .iter()
-            .zip(&topology.bindings)
-            .skip(published_count)
-        {
-            let marker = ShardedD1::initialize_shard(database.database(), name)
+        for (index, (database, name)) in databases.iter().zip(&topology.bindings).enumerate() {
+            let published = layout
+                .shards
+                .get(index)
+                .map(|shard| shard.identity.as_str());
+            let marker = ShardedD1::initialize_shard(database.database(), name, &owner, published)
                 .await
                 .map_err(binding_error)?;
-            layout.shards.push(marker);
+            if marker.partition_key.is_some() {
+                return Err(binding_error("D1 shard already belongs to a partition").into());
+            }
+            if index >= published_count {
+                layout.shards.push(marker);
+            }
         }
 
         for (database, identity) in databases.iter().zip(&layout.shards) {
-            verify(database.database(), identity).await?;
             manager.add_sqlite_binding(
                 &topology.connection,
                 ConnectionConfig::new(format!("d1://{}", identity.binding)),
@@ -152,6 +157,9 @@ async fn prepare_shards(
             }
             .migrate(|_| {})
             .await?;
+            validate_key(database.database(), topology)
+                .await
+                .map_err(binding_error)?;
         }
 
         // A database can receive rows only after its schema is ready and its identity is published.
@@ -164,6 +172,28 @@ async fn prepare_shards(
             return Ok(layout);
         }
     }
+}
+
+// Routing hashes the exact text bytes. SQLite must enforce the same equality.
+async fn validate_key(database: &D1Database, topology: &Topology) -> worker::Result<()> {
+    let valid = database
+        .prepare(
+            "SELECT 1 AS valid FROM pragma_table_info(?1) AS column_info
+             JOIN pragma_index_list(?1) AS idx ON idx.origin = 'pk'
+             JOIN pragma_index_xinfo(idx.name) AS part ON part.cid = column_info.cid
+             WHERE column_info.pk = 1 AND column_info.name = ?2
+               AND upper(column_info.type) IN ('TEXT', 'VARCHAR') AND part.coll = 'BINARY'
+               AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk > 1)",
+        )
+        .bind(&[topology.table.as_str().into(), topology.key.as_str().into()])?
+        .first::<u32>(Some("valid"))
+        .await?;
+    if valid.is_none() {
+        return Err(Error::RustError(
+            "Sharded D1 requires a single text primary key with BINARY collation".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn verify(database: &D1Database, identity: &ShardMarker) -> Result<(), DatabaseError> {
@@ -293,7 +323,11 @@ impl LogicalTable {
             .split(", ")
             .map(column_name)
             .collect::<Option<Vec<_>>>()?;
+        let mut seen = BTreeSet::new();
         if columns.len() != statement.bindings.len()
+            || columns
+                .iter()
+                .any(|column| !seen.insert(column.to_ascii_lowercase()))
             || !values
                 .split(", ")
                 .eq(std::iter::repeat_n("?", columns.len()))

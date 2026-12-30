@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use laravel::axum::extract::Path;
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::{create, model};
 use laravel::{
@@ -89,12 +90,42 @@ async fn read_label() -> laravel::Result<Json<Option<Label>>> {
     Ok(Json(Label::find("shared-id".to_owned()).await?))
 }
 
+#[model(table = "incidents", connection = "incident_store")]
+struct Incident {
+    #[key]
+    id: String,
+}
+
+async fn store_incident(Path(id): Path<String>) -> laravel::Result<Json<Incident>> {
+    Ok(Json(create!(Incident { id }).await?))
+}
+
+async fn show_incident(Path(id): Path<String>) -> laravel::Result<Json<Option<Incident>>> {
+    Ok(Json(Incident::find(id).await?))
+}
+
+async fn duplicate_columns() -> laravel::Result<String> {
+    let result = connection("incident_store")?
+        .query("insert into `incidents` (`ID`, `id`) values (?, ?)")
+        .bind("incident-40")
+        .bind("incident-41")
+        .statement()
+        .await;
+    Ok(match result {
+        Ok(_) => "accepted".into(),
+        Err(error) => error.to_string(),
+    })
+}
+
 fn configure() -> ApplicationBuilder {
     laravel::Application::configure()
         .with_migrations(catalog())
         .with_routing(|routes, _| {
             routes.api(|router| {
                 router.get("/labels", labels);
+                router.post("/duplicate-columns", duplicate_columns);
+                router.get("/incidents/{id}", show_incident);
+                router.post("/incidents/{id}", store_incident);
                 for path in [
                     "/shards/initial/{partition}",
                     "/shards/expanded/{partition}",

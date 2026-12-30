@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use worker::{D1Database, Error, send::SendWrapper};
 
-use super::{ShardMarker, Topology};
+use super::{ShardMarker, ShardedD1, Topology};
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Layout {
@@ -76,6 +76,14 @@ impl Directory {
             ])
             .await?;
         Ok(())
+    }
+
+    pub(super) async fn owner(&self, topology: &Topology) -> worker::Result<String> {
+        let scope = format!(
+            "table:{}:{}:{}",
+            self.connection, topology.table, topology.key
+        );
+        Ok(ShardedD1::directory_owner(&self.database, &scope).await?)
     }
 
     pub(super) async fn load(
