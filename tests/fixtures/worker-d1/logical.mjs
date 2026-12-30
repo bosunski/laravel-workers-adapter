@@ -41,7 +41,8 @@ async function start(t, config = initial) {
     return {
         update: config => server.update(options(t, config)),
         env: () => server.getWorker(initial.name).getEnv(),
-        post: path => server.fetch(origin + path, { method: 'POST' }),
+        get: path => server.fetch(origin + path),
+        post: (path, options = {}) => server.fetch(origin + path, { ...options, method: 'POST' }),
         insert: id => server.fetch(origin + '/api/incidents/' + id, { method: 'POST' }),
         find: id => server.fetch(origin + '/api/incidents/' + id),
     };
@@ -317,6 +318,7 @@ test('a populated sqliteData table is not an internal SQLite table', async t => 
     assert.equal((await app.post('/test/register/DB_01')).status, 409);
     assert.equal((await app.post('/test/create/acme')).status, 409);
     assert.deepEqual(await env.DB_01.prepare('SELECT id FROM sqliteData').raw(), [[42]]);
+    assert.deepEqual(await env.DB_01.prepare("SELECT name FROM sqlite_schema WHERE name GLOB '_laravel_*'").raw(), []);
 });
 
 test('a missing migration catalog leaves fresh shards available for the corrected connection', async t => {
@@ -359,10 +361,7 @@ test('a lost placement cannot hide or duplicate an incident after another expans
     assert.deepEqual(await ids(before.DB_03), [['incident-45']]);
     await before.DIRECTORY.prepare("DELETE FROM _laravel_d1_record_placements WHERE record_key = 'incident-45'").run();
 
-    const fourth = structuredClone(expanded);
-    fourth.vars.D1_TABLE_SHARDS.bindings.push('DB_04');
-    fourth.d1_databases.push({ binding: 'DB_04', database_name: 'local-test-shard-04', database_id: crypto.randomUUID() });
-    await app.update(fourth);
+    await app.update(fourShards());
     assert.deepEqual(await (await app.find('incident-45')).json(), { id: 'incident-45' });
     assert.equal((await app.insert('incident-45')).status, 500);
 
@@ -443,4 +442,110 @@ test('a warm Worker rejects a trigger added after admission', async t => {
     await env.DB_01.prepare('DROP TRIGGER normalize').run();
     assert.equal((await app.insert('incident-40')).status, 200);
     assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
+});
+
+function partitionsOnly() {
+    const config = structuredClone(initial);
+    delete config.vars.D1_TABLE_SHARDS;
+    return config;
+}
+
+async function assignedPartition(t) {
+    const app = await start(t, partitionsOnly());
+    assert.equal((await app.post('/test/register/DB_01')).status, 204);
+    assert.equal((await app.post('/test/create/acme')).status, 204);
+    const write = await app.post('/api/shards/expanded/acme', {
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify('private'),
+    });
+    assert.equal(write.status, 200);
+    return app;
+}
+
+test('the default starter refuses an existing partition before booting the default app', async t => {
+    const app = await assignedPartition(t);
+    const rebound = partitionsOnly();
+    rebound.d1_databases.find(db => db.binding === 'DB').database_id =
+        rebound.d1_databases.find(db => db.binding === 'DB_01').database_id;
+    await app.update(rebound);
+
+    assert.equal((await app.get('/api/labels')).status, 500);
+    const env = await app.env();
+    assert.deepEqual(await env.DB_01.prepare('SELECT key, value FROM labels').raw(), [['shared-id', 'private']]);
+
+    const read = await app.get('/api/shards/expanded/acme');
+    assert.equal(read.status, 200);
+    assert.deepEqual(await read.json(), { key: 'shared-id', value: 'private' });
+});
+
+async function failedRetry(app) {
+    const result = await app.post('/test/register-broken/DB_01');
+    assert.equal(result.status, 500);
+    assert.match(await result.text(), /Deliberately failed shard migration/);
+}
+
+async function verifyRecovery(app) {
+    const env = await app.env();
+    const state = () => env.DIRECTORY.prepare("SELECT state FROM _laravel_d1_shards WHERE binding = 'DB_01'").first('state');
+    assert.equal(await state(), 1);
+    assert.equal((await app.post('/test/create/acme')).status, 409);
+
+    assert.equal((await app.post('/test/register/DB_01')).status, 204);
+    assert.equal(await state(), 2);
+    assert.equal((await app.post('/test/create/acme')).status, 204);
+}
+
+test('warm registration checks the requested catalog and quarantines a failed retry', async t => {
+    const app = await start(t, partitionsOnly());
+    assert.equal((await app.post('/test/register/DB_01')).status, 204);
+    await failedRetry(app);
+    await verifyRecovery(app);
+});
+
+test('a failed retry after restart blocks allocation until registration succeeds', async t => {
+    const app = await start(t, partitionsOnly());
+    assert.equal((await app.post('/test/register/DB_01')).status, 204);
+    const restarted = partitionsOnly();
+    restarted.vars.REVISION = 'next';
+    await app.update(restarted);
+    await failedRetry(app);
+    await verifyRecovery(app);
+});
+
+test('retrying migrations preserves a live partition and its data', async t => {
+    const app = await assignedPartition(t);
+    await failedRetry(app);
+    const read = await app.get('/api/shards/expanded/acme');
+    assert.equal(read.status, 200);
+    assert.deepEqual(await read.json(), { key: 'shared-id', value: 'private' });
+    assert.equal((await app.post('/test/create/other')).status, 409);
+});
+
+function fourShards() {
+    const config = structuredClone(expanded);
+    config.vars.D1_TABLE_SHARDS.bindings.push('DB_04');
+    config.d1_databases.push({ binding: 'DB_04', database_name: 'local-test-shard-04', database_id: crypto.randomUUID() });
+    return config;
+}
+
+test('recovery skips unpublished shard counts on a direct expansion', async t => {
+    const app = await start(t);
+    assert.equal((await app.insert('incident-40')).status, 200);
+    await app.update(fourShards());
+    assert.equal((await app.find('missing')).status, 200);
+    const env = await app.env();
+    const layout = await env.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards');
+    assert.deepEqual(JSON.parse(layout).published_sizes, [2, 4]);
+    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
+});
+
+test('a directory rollback retains all shard counts published before recovery', async t => {
+    const { app } = await restoreTwoShardDirectory(t);
+    await app.update(fourShards());
+    assert.deepEqual(await (await app.find('incident-45')).json(), { id: 'incident-45' });
+    const env = await app.env();
+    const layout = await env.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards');
+    assert.deepEqual(JSON.parse(layout).published_sizes, [2, 3, 4]);
+    assert.equal((await app.insert('incident-45')).status, 500);
+    assert.deepEqual(await ids(env.DB_03), [['incident-45']]);
 });

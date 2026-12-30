@@ -103,9 +103,10 @@ impl ShardedD1 {
         binding: &str,
     ) -> Result<()> {
         let (name, migrations) = self.configured_shard(binding)?;
+        Self::protect_default(env).await?;
         let database = Self::bound_database(env, name)?;
         let directory = self.directory(env).await?;
-        let migration = migrations.lock().await;
+        let mut migration = migrations.lock().await;
 
         let owner = Self::directory_owner(&directory, "partitions").await?;
         let registered = Self::registered_shard(&directory, name).await?;
@@ -133,15 +134,63 @@ impl ShardedD1 {
             }
         };
         Self::verify_identity(&database, &shard.binding, &shard.identity).await?;
+
+        // A claim and the transition out of the allocation pool both use
+        // conditional writes in the directory. Whichever commits first wins.
+        let attempt = Self::begin_registration(&directory, &shard).await?;
+        *migration = D1Migrations::new("d1");
         migration
             .boot(WorkerBindings::new(app, env).d1("d1", name)?.finish())
             .await?;
-        directory
-            .prepare("UPDATE _laravel_d1_shards SET state = 2 WHERE binding = ?1 AND identity = ?2")
-            .bind(&[name.into(), shard.identity.as_str().into()])?
+
+        // A slower, superseded registration must not undo a later failure.
+        let result = directory
+            .prepare(
+                "UPDATE _laravel_d1_shards SET state = 2
+                 WHERE binding = ?1 AND identity = ?2 AND EXISTS (
+                     SELECT 1 FROM _laravel_d1_registrations WHERE binding = ?1 AND attempt = ?3
+                 )",
+            )
+            .bind(&[name.into(), shard.identity.as_str().into(), attempt.into()])?
             .run()
             .await?;
+        if result.meta()?.and_then(|meta| meta.changes) != Some(1) {
+            return Err(ShardedD1Error::ShardNotReady);
+        }
         Ok(())
+    }
+
+    async fn begin_registration(directory: &D1Database, shard: &ShardIdentity) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Registration {
+            attempt: String,
+        }
+
+        let binding = shard.binding.as_str();
+        let quarantine = directory
+            .prepare(
+                "UPDATE _laravel_d1_shards SET state = 1
+                 WHERE binding = ?1 AND identity = ?2 AND NOT EXISTS (
+                     SELECT 1 FROM _laravel_d1_placements WHERE binding = ?1
+                 )",
+            )
+            .bind(&[binding.into(), shard.identity.as_str().into()])?;
+        let register = directory
+            .prepare(
+                "INSERT INTO _laravel_d1_registrations (binding, attempt)
+                 SELECT binding, lower(hex(randomblob(16))) FROM _laravel_d1_shards
+                 WHERE binding = ?1 AND identity = ?2
+                 ON CONFLICT(binding) DO UPDATE SET attempt = excluded.attempt RETURNING attempt",
+            )
+            .bind(&[binding.into(), shard.identity.as_str().into()])?;
+        let results = directory.batch(vec![quarantine, register]).await?;
+        results
+            .last()
+            .ok_or(ShardedD1Error::ShardNotReady)?
+            .results::<Registration>()?
+            .pop()
+            .map(|registration| registration.attempt)
+            .ok_or(ShardedD1Error::IdentityMismatch)
     }
 
     /// Assign a ready shard from an authorized application creation flow.
@@ -256,17 +305,22 @@ impl ShardedD1 {
         env.d1(binding).map_err(|_| ShardedD1Error::MissingBinding)
     }
 
+    pub(crate) async fn check_default(env: &Env) -> Result<()> {
+        let database = Self::bound_database(env, "DB")?;
+        if Self::marker(&database).await?.is_some() {
+            return Err(ShardedD1Error::IdentityMismatch);
+        }
+        Ok(())
+    }
+
     // Two binding names can resolve to the same physical D1 database. Mark the
     // default before any empty-shard claim, even when it has no migrations yet.
     pub(super) async fn protect_default(env: &Env) -> Result<()> {
         if !js_sys::Reflect::has(env, &"DB".into()).map_err(Error::from)? {
             return Ok(());
         }
-        let database = Self::bound_database(env, "DB")?;
-        if Self::marker(&database).await?.is_some() {
-            return Err(ShardedD1Error::IdentityMismatch);
-        }
-        database
+        Self::check_default(env).await?;
+        Self::bound_database(env, "DB")?
             .prepare(
                 "CREATE TABLE IF NOT EXISTS _laravel_d1_default (singleton INTEGER PRIMARY KEY)",
             )
@@ -278,7 +332,6 @@ impl ShardedD1 {
     async fn directory(&self, env: &Env) -> Result<D1Database> {
         let directory = Self::bound_database(env, self.directory)?;
         if !self.directory_ready.get() {
-            Self::protect_default(env).await?;
             directory
                 .batch(vec![
                     directory.prepare(
@@ -286,6 +339,12 @@ impl ShardedD1 {
                             binding TEXT PRIMARY KEY NOT NULL,
                             identity TEXT UNIQUE NOT NULL,
                             state INTEGER NOT NULL DEFAULT 1 CHECK (state IN (1, 2))
+                        )",
+                    ),
+                    directory.prepare(
+                        "CREATE TABLE IF NOT EXISTS _laravel_d1_registrations (
+                            binding TEXT PRIMARY KEY NOT NULL,
+                            attempt TEXT NOT NULL
                         )",
                     ),
                     directory.prepare(
@@ -341,6 +400,18 @@ impl ShardedD1 {
         owner: &str,
         published: Option<&str>,
     ) -> Result<ShardMarker> {
+        // Avoid leaving metadata behind in a foreign database. The batch below
+        // repeats the empty-schema check atomically with the ownership claim.
+        let foreign = database.prepare(
+            "SELECT 1 AS present FROM sqlite_schema
+             WHERE name != '_cf_KV' AND name NOT GLOB 'sqlite_*'
+               AND NOT EXISTS (
+                   SELECT 1 FROM sqlite_schema WHERE name = '_laravel_d1_identity' AND type = 'table'
+               ) LIMIT 1",
+        ).first::<u32>(Some("present")).await?;
+        if foreign.is_some() {
+            return Err(ShardedD1Error::IdentityMismatch);
+        }
         let published = published.map_or(wasm_bindgen::JsValue::NULL, Into::into);
 
         // Claim and mint in one transaction. A legacy marker may acquire an owner

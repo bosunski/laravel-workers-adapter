@@ -82,6 +82,9 @@ pub async fn serve(
         thread_local! {
             static MIGRATIONS: Rc<D1Migrations> = Rc::new(D1Migrations::new("d1"));
         }
+        // An ordinary starter can be rebound to a previously claimed shard
+        // even when the deployment no longer configures logical sharding.
+        crate::database::ShardedD1::check_default(&env).await?;
         let app = bindings.d1("d1", "DB")?.finish();
         let app = crate::runtime::database::logical_d1::configure(app, &env)?;
         MIGRATIONS.with(Rc::clone).fetch(app, request, env).await?

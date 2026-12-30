@@ -100,7 +100,7 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
                     key: topology.key,
                     shards,
                     directory,
-                    initial_shards: layout.initial_shards,
+                    published_sizes: layout.published_sizes.clone(),
                 },
             );
             Ok::<_, laravel::Error>(())
@@ -136,6 +136,7 @@ async fn prepare_shards(
                 None,
                 Layout {
                     initial_shards: databases.len(),
+                    published_sizes: BTreeSet::new(),
                     shards: Vec::new(),
                 },
             ),
@@ -220,11 +221,23 @@ async fn validate_key(database: &D1Database, table: &str, key: &str) -> worker::
 }
 
 async fn verify(database: &D1Database, identity: &ShardMarker) -> Result<(), DatabaseError> {
-    let marker = ShardedD1::verify_identity(database, &identity.binding, &identity.identity)
+    let verified = database
+        .prepare(
+            "SELECT 1 AS verified FROM _laravel_d1_identity WHERE singleton = 1
+             AND binding = ?1 AND identity = ?2 AND partition_key IS NULL",
+        )
+        .bind(&[
+            identity.binding.as_str().into(),
+            identity.identity.as_str().into(),
+        ])
+        .map_err(binding_error)?
+        .first::<u32>(Some("verified"))
         .await
         .map_err(binding_error)?;
-    if marker.partition_key.is_some() {
-        return Err(binding_error("D1 shard already belongs to a partition"));
+    if verified.is_none() {
+        return Err(binding_error(
+            "D1 shard identity does not match the logical layout",
+        ));
     }
     Ok(())
 }
@@ -239,7 +252,7 @@ struct LogicalTable {
     key: String,
     shards: Vec<Shard>,
     directory: Directory,
-    initial_shards: usize,
+    published_sizes: BTreeSet<usize>,
 }
 
 impl LogicalTable {
@@ -315,7 +328,9 @@ impl LogicalTable {
             ));
         }
 
-        let candidates = (self.initial_shards..=count)
+        let candidates = self
+            .published_sizes
+            .iter()
             .map(|size| hash % size)
             .collect::<BTreeSet<_>>();
         let current = &self.shards[hash % count];
@@ -339,21 +354,29 @@ impl LogicalTable {
     }
 
     async fn contains(&self, shard: &Shard, key: &str) -> Result<bool, DatabaseError> {
-        verify(shard.query.database(), &shard.identity).await?;
+        // Combine the identity check and indexed probe in a single D1 request.
+        // No marker row means a binding conflict, not a missing record.
         let sql = format!(
-            "select 1 as present from `{}` where `{}` COLLATE BINARY = ?1",
+            "SELECT EXISTS(SELECT 1 FROM `{}` WHERE `{}` COLLATE BINARY = ?1) AS present
+             FROM _laravel_d1_identity WHERE singleton = 1 AND binding = ?2
+             AND identity = ?3 AND partition_key IS NULL",
             self.table, self.key
         );
-        shard
+        let present = shard
             .query
             .database()
             .prepare(sql)
-            .bind(&[key.into()])
+            .bind(&[
+                key.into(),
+                shard.identity.binding.as_str().into(),
+                shard.identity.identity.as_str().into(),
+            ])
             .map_err(binding_error)?
             .first::<u32>(Some("present"))
             .await
-            .map(|row| row.is_some())
-            .map_err(binding_error)
+            .map_err(binding_error)?
+            .ok_or_else(|| binding_error("D1 shard identity mismatch during placement recovery"))?;
+        Ok(present == 1)
     }
 
     fn operation<'a>(&self, statement: &'a SqliteStatement) -> Option<Operation<'a>> {

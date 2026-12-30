@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use worker::{D1Database, Error, send::SendWrapper};
 
@@ -6,6 +8,8 @@ use super::{ShardMarker, ShardedD1, Topology};
 #[derive(Deserialize, Serialize)]
 pub(super) struct Layout {
     pub(super) initial_shards: usize,
+    #[serde(default)]
+    pub(super) published_sizes: BTreeSet<usize>,
     pub(super) shards: Vec<ShardMarker>,
 }
 
@@ -16,22 +20,36 @@ impl Layout {
             let shards: Vec<ShardMarker> = serde_wasm_bindgen::from_value(value)?;
             return Ok(Self {
                 initial_shards: shards.len(),
+                published_sizes: BTreeSet::from([shards.len()]),
                 shards,
             });
         }
-        Ok(serde_wasm_bindgen::from_value(value)?)
+        let mut layout: Self = serde_wasm_bindgen::from_value(value)?;
+        // Older directories did not track skipped sizes. Preserve all possible
+        // destinations for those deployments.
+        if layout.published_sizes.is_empty() {
+            layout.published_sizes = (layout.initial_shards..=layout.shards.len()).collect();
+        }
+        if layout.published_sizes.first() != Some(&layout.initial_shards)
+            || layout.published_sizes.last() != Some(&layout.shards.len())
+            || layout.initial_shards < 2
+        {
+            return Err(Error::RustError("Invalid D1 shard count history".into()));
+        }
+        Ok(layout)
     }
 
     // A directory-only restore must not replace an appended database under
     // the same binding. Compare the shared prefix before publishing any change.
-    pub(super) async fn check_history(&self, first: &D1Database) -> worker::Result<()> {
+    pub(super) async fn check_history(&mut self, first: &D1Database) -> worker::Result<()> {
+        self.published_sizes.insert(self.shards.len());
         first
             .prepare(
                 "CREATE TABLE IF NOT EXISTS _laravel_d1_layout (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                shard_count INTEGER NOT NULL,
-                layout TEXT NOT NULL
-            )",
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    shard_count INTEGER NOT NULL,
+                    layout TEXT NOT NULL
+                )",
             )
             .run()
             .await?;
@@ -54,6 +72,10 @@ impl Layout {
             return Err(Error::RustError(
                 "The directory conflicts with the recorded D1 shard layout".into(),
             ));
+        }
+        // The directory may have been restored to an earlier expansion.
+        if previous.shards.len() <= self.shards.len() {
+            self.published_sizes.extend(previous.published_sizes);
         }
         Ok(())
     }
