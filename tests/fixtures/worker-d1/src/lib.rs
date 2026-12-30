@@ -106,6 +106,30 @@ async fn show_incident(Path(id): Path<String>) -> laravel::Result<Json<Option<In
     Ok(Json(Incident::find(id).await?))
 }
 
+async fn list_incidents() -> laravel::Result<Json<Vec<Incident>>> {
+    Ok(Json(Incident::all().await?))
+}
+
+#[model(table = "incidents", connection = "incident_store")]
+struct IncidentDetails {
+    title: Option<String>,
+    #[key]
+    id: String,
+}
+
+async fn list_details() -> laravel::Result<Json<Vec<IncidentDetails>>> {
+    Ok(Json(IncidentDetails::all().await?))
+}
+
+async fn ordered_incidents() -> laravel::Result<Json<Vec<Incident>>> {
+    Ok(Json(
+        Incident::query()
+            .order_by(Incident::id.desc())
+            .get()
+            .await?,
+    ))
+}
+
 async fn duplicate_columns() -> laravel::Result<String> {
     let result = connection("incident_store")?
         .query("insert into `incidents` (`ID`, `id`) values (?, ?)")
@@ -126,6 +150,9 @@ fn configure() -> ApplicationBuilder {
             routes.api(|router| {
                 router.get("/labels", labels);
                 router.post("/duplicate-columns", duplicate_columns);
+                router.get("/incidents", list_incidents);
+                router.get("/incident-details", list_details);
+                router.get("/ordered-incidents", ordered_incidents);
                 router.get("/incidents/{id}", show_incident);
                 router.post("/incidents/{id}", store_incident);
                 for path in [

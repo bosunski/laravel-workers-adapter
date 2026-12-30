@@ -120,8 +120,7 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
                 &topology.connection,
                 ConnectionConfig::new(format!("d1://{}", topology.connection)),
                 LogicalTable {
-                    table: topology.table,
-                    key: topology.key,
+                    topology: topology.clone(),
                     shards,
                     directory,
                     published_sizes,
@@ -197,7 +196,7 @@ async fn prepare_shards(
             }
             .migrate(|_| {})
             .await?;
-            validate_key(database.database(), &topology.table, &topology.key)
+            validated_schema(database.database(), topology)
                 .await
                 .map_err(binding_error)?;
         }
@@ -219,34 +218,37 @@ async fn prepare_shards(
 }
 
 // Routing hashes the exact text bytes. SQLite must enforce the same equality.
-async fn validate_key(database: &D1Database, table: &str, key: &str) -> worker::Result<()> {
-    let valid = database
+async fn validated_schema(database: &D1Database, topology: &Topology) -> worker::Result<String> {
+    let schema = database
         .prepare(
-            "SELECT 1 AS valid FROM pragma_table_info(?1) AS column_info
+            "SELECT tbl.sql AS definition FROM sqlite_schema AS tbl
+             JOIN pragma_table_info(?1) AS column_info
              JOIN pragma_index_list(?1) AS idx ON idx.origin = 'pk'
              JOIN pragma_index_xinfo(idx.name) AS part ON part.cid = column_info.cid
-             WHERE column_info.pk = 1 AND column_info.name = ?2
+             WHERE tbl.type = 'table' AND tbl.name = ?1 COLLATE NOCASE
+               AND column_info.pk = 1 AND column_info.name = ?2
                AND upper(column_info.type) IN ('TEXT', 'VARCHAR') AND part.coll = 'BINARY'
                AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk > 1)
                AND NOT EXISTS (
                    SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE
                )",
         )
-        .bind(&[table.into(), key.into()])?
-        .first::<u32>(Some("valid"))
+        .bind(&[topology.table.as_str().into(), topology.key.as_str().into()])?
+        .first::<String>(Some("definition"))
         .await?;
-    if valid.is_none() {
-        return Err(Error::RustError(
-            "Sharded D1 requires a trigger-free table with a single text primary key using BINARY collation".into(),
-        ));
-    }
-    Ok(())
+    schema.ok_or_else(|| Error::RustError(
+        "Sharded D1 requires a trigger-free table with a single text primary key using BINARY collation".into(),
+    ))
 }
 
-async fn verify(database: &D1Database, identity: &ShardMarker) -> Result<(), DatabaseError> {
-    let verified = database
+async fn verified_owner(
+    database: &D1Database,
+    identity: &ShardMarker,
+) -> Result<String, DatabaseError> {
+    database
         .prepare(
-            "SELECT 1 AS verified FROM _laravel_d1_identity WHERE singleton = 1
+            "SELECT owner FROM _laravel_d1_identity JOIN _laravel_d1_owner USING (singleton)
+             WHERE singleton = 1
              AND binding = ?1 AND identity = ?2 AND partition_key IS NULL",
         )
         .bind(&[
@@ -254,15 +256,10 @@ async fn verify(database: &D1Database, identity: &ShardMarker) -> Result<(), Dat
             identity.identity.as_str().into(),
         ])
         .map_err(binding_error)?
-        .first::<u32>(Some("verified"))
+        .first(Some("owner"))
         .await
-        .map_err(binding_error)?;
-    if verified.is_none() {
-        return Err(binding_error(
-            "D1 shard identity does not match the logical layout",
-        ));
-    }
-    Ok(())
+        .map_err(binding_error)?
+        .ok_or_else(|| binding_error("D1 shard identity does not match the logical layout"))
 }
 
 struct Shard {
@@ -270,9 +267,19 @@ struct Shard {
     identity: ShardMarker,
 }
 
+impl Shard {
+    async fn read_models(&self, sql: &str) -> Result<SqliteResponse, DatabaseError> {
+        self.query
+            .query(SqliteStatement {
+                sql: sql.to_owned(),
+                bindings: Vec::new(),
+            })
+            .await
+    }
+}
+
 struct LogicalTable {
-    table: String,
-    key: String,
+    topology: Topology,
     shards: Vec<Shard>,
     directory: Directory,
     published_sizes: BTreeSet<usize>,
@@ -284,8 +291,12 @@ impl LogicalTable {
         mut statement: SqliteStatement,
         returns_rows: bool,
     ) -> Result<SqliteResponse, DatabaseError> {
+        if returns_rows && self.is_model_scan(&statement) {
+            return self.scan(&statement.sql).await;
+        }
+
         let operation = self.operation(&statement).ok_or_else(|| {
-            binding_error("Sharded D1 supports single-row inserts with an explicit text key and primary-key lookups")
+            binding_error("Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups and unfiltered model reads")
         })?;
         let key = operation.key();
         let hash = stable_hash(key);
@@ -306,10 +317,10 @@ impl LogicalTable {
                 }
             }
         };
-        verify(shard.query.database(), &shard.identity).await?;
+        verified_owner(shard.query.database(), &shard.identity).await?;
         // A migration on another deployment may have changed a warm isolate's schema.
         if matches!(operation, Operation::Insert(_)) {
-            validate_key(shard.query.database(), &self.table, &self.key)
+            validated_schema(shard.query.database(), &self.topology)
                 .await
                 .map_err(binding_error)?;
         }
@@ -323,6 +334,117 @@ impl LogicalTable {
         } else {
             shard.query.execute(statement).await
         }
+    }
+
+    // Model::all() selects the model's qualified columns, which may be a
+    // subset of the physical table. Require its key exactly once.
+    fn is_model_scan(&self, statement: &SqliteStatement) -> bool {
+        if !statement.bindings.is_empty() {
+            return false;
+        }
+        let table = &self.topology.table;
+        let Some(fields) = statement
+            .sql
+            .strip_prefix("select ")
+            .and_then(|sql| sql.strip_suffix(&format!(" from `{table}`")))
+        else {
+            return false;
+        };
+
+        let prefix = format!("`{table}`.");
+        let mut columns = BTreeSet::new();
+        let mut has_key = false;
+        for field in fields.split(", ") {
+            let Some(name) = field.strip_prefix(&prefix).and_then(column_name) else {
+                return false;
+            };
+            if !columns.insert(name.to_ascii_lowercase()) {
+                return false;
+            }
+            has_key |= name == self.topology.key;
+        }
+        has_key
+    }
+
+    // A warm isolate can predate an expansion. A restored directory can
+    // also lag the layout recorded on the first shard (or vice versa).
+    async fn verify_layout(&self) -> Result<(), DatabaseError> {
+        let recorded = Layout::recorded(self.shards[0].query.database())
+            .await
+            .map_err(binding_error)?;
+        let published = self
+            .directory
+            .load(&self.topology)
+            .await
+            .map_err(binding_error)?;
+        let Some((_, live)) = published else {
+            return Err(binding_error("No published D1 layout for this model"));
+        };
+        let identities = self.shards.iter().map(|shard| &shard.identity);
+        if !live.shards.iter().eq(identities)
+            || recorded.is_none_or(|history| history.shards != live.shards)
+        {
+            return Err(binding_error(
+                "A full model read requires the complete published D1 layout",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn scan(&self, sql: &str) -> Result<SqliteResponse, DatabaseError> {
+        let (first, rest) = self
+            .shards
+            .split_first()
+            .ok_or_else(|| binding_error("No D1 shards available"))?;
+        self.verify_layout().await?;
+
+        let owner = verified_owner(first.query.database(), &first.identity).await?;
+        self.directory
+            .verify_owner(&owner)
+            .await
+            .map_err(binding_error)?;
+        let schema = validated_schema(first.query.database(), &self.topology)
+            .await
+            .map_err(binding_error)?;
+        let mut result = first.read_models(sql).await?;
+        for shard in rest {
+            let database = shard.query.database();
+            if verified_owner(database, &shard.identity).await? != owner {
+                return Err(binding_error("D1 shards have different owners"));
+            }
+            let definition = validated_schema(database, &self.topology)
+                .await
+                .map_err(binding_error)?;
+            if definition != schema {
+                return Err(binding_error("D1 shard table definitions differ"));
+            }
+
+            let response = shard.read_models(sql).await?;
+            if result.columns != response.columns {
+                return Err(binding_error("D1 shard result columns differ"));
+            }
+            result.rows.extend(response.rows);
+        }
+
+        let key = result
+            .columns
+            .iter()
+            .position(|name| name == &self.topology.key)
+            .ok_or_else(|| binding_error("D1 shard result is missing the model key"))?;
+        let mut ids = BTreeSet::new();
+        for row in &result.rows {
+            let Some(SqliteCell::Text(id)) = row.get(key) else {
+                return Err(binding_error("D1 shard returned a non-text model key"));
+            };
+            if !ids.insert(id) {
+                return Err(binding_error("The same ID exists on multiple D1 shards"));
+            }
+        }
+
+        // Do not return an obsolete prefix if another deployment expanded during the read.
+        self.verify_layout().await?;
+        result.rows_affected = result.rows.len() as u64;
+        Ok(result)
     }
 
     fn binding(&self, name: &str) -> Result<&Shard, DatabaseError> {
@@ -358,7 +480,7 @@ impl LogicalTable {
             .collect::<BTreeSet<_>>();
         let current = &self.shards[hash % count];
         if candidates.len() == 1 {
-            verify(current.query.database(), &current.identity).await?;
+            verified_owner(current.query.database(), &current.identity).await?;
             return Ok(current);
         }
 
@@ -383,7 +505,7 @@ impl LogicalTable {
             "SELECT EXISTS(SELECT 1 FROM `{}` WHERE `{}` COLLATE BINARY = ?1) AS present
              FROM _laravel_d1_identity WHERE singleton = 1 AND binding = ?2
              AND identity = ?3 AND partition_key IS NULL",
-            self.table, self.key
+            self.topology.table, self.topology.key
         );
         let present = shard
             .query
@@ -404,8 +526,8 @@ impl LogicalTable {
 
     fn operation<'a>(&self, statement: &'a SqliteStatement) -> Option<Operation<'a>> {
         let text = &statement.sql;
-        let table = &self.table;
-        let key = &self.key;
+        let table = &self.topology.table;
+        let key = &self.topology.key;
         let source = format!(" from `{table}` where ");
         if let Some((projection, predicate)) = text
             .strip_prefix("select ")

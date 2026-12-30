@@ -40,6 +40,28 @@ impl Layout {
         Ok(layout)
     }
 
+    pub(super) async fn recorded(first: &D1Database) -> worker::Result<Option<Self>> {
+        #[derive(Deserialize)]
+        struct Record {
+            shard_count: usize,
+            layout: String,
+        }
+
+        let record = first
+            .prepare("SELECT shard_count, layout FROM _laravel_d1_layout WHERE singleton = 1")
+            .first::<Record>(None)
+            .await?;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+
+        let layout = Self::decode(&record.layout)?;
+        if record.shard_count != layout.shards.len() {
+            return Err(Error::RustError("Invalid recorded D1 shard count".into()));
+        }
+        Ok(Some(layout))
+    }
+
     // A directory-only restore must not replace an appended database under
     // the same binding. Compare the shared prefix before publishing any change.
     pub(super) async fn check_history(&mut self, first: &D1Database) -> worker::Result<()> {
@@ -54,15 +76,10 @@ impl Layout {
             )
             .run()
             .await?;
-        let stored = first
-            .prepare("SELECT layout FROM _laravel_d1_layout WHERE singleton = 1")
-            .first::<String>(Some("layout"))
-            .await?;
-        let Some(stored) = stored else {
+        let Some(previous) = Self::recorded(first).await? else {
             return Ok(());
         };
 
-        let previous = Self::decode(&stored)?;
         if previous.initial_shards != self.initial_shards
             || previous
                 .shards
@@ -177,17 +194,7 @@ impl Directory {
                 .first::<String>(Some("owner"))
                 .await?
         {
-            // Earlier directories scoped tokens to the table or table and key.
-            return self
-                .database
-                .prepare(
-                    "SELECT owner FROM _laravel_d1_owners
-                 WHERE owner = ?1 AND (scope = ?2 OR scope GLOB ?2 || ':*')",
-                )
-                .bind(&[claim.into(), scope.into()])?
-                .first(Some("owner"))
-                .await?
-                .ok_or_else(|| ShardedD1Error::IdentityMismatch.into());
+            return self.verify_owner(&claim).await;
         }
 
         // Fixed layouts predate owner tokens. Only their published directory
@@ -212,6 +219,20 @@ impl Directory {
             .await?;
         }
         Ok(ShardedD1::directory_owner(&self.database, &scope).await?)
+    }
+
+    pub(super) async fn verify_owner(&self, claim: &str) -> worker::Result<String> {
+        // Earlier directories scoped tokens to the table or table and key.
+        let scope = format!("table:{}", self.connection);
+        self.database
+            .prepare(
+                "SELECT owner FROM _laravel_d1_owners
+                 WHERE owner = ?1 AND (scope = ?2 OR scope GLOB ?2 || ':*')",
+            )
+            .bind(&[claim.into(), scope.into()])?
+            .first(Some("owner"))
+            .await?
+            .ok_or_else(|| ShardedD1Error::IdentityMismatch.into())
     }
 
     pub(super) async fn load(

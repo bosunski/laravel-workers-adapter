@@ -91,7 +91,7 @@ struct ShardIdentity {
     state: i32,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(super) struct ShardMarker {
     pub(super) binding: String,
     pub(super) identity: String,

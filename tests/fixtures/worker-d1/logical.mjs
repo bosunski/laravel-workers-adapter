@@ -52,6 +52,129 @@ async function ids(database) {
     return database.prepare('SELECT id FROM incidents ORDER BY id').raw();
 }
 
+async function allIncidents(app, path = '/api/incidents') {
+    const response = await app.get(path);
+    assert.equal(response.status, 200, await response.clone().text());
+    const rows = await response.json();
+    return rows.toSorted((left, right) => left.id.localeCompare(right.id, 'en'));
+}
+
+test('Incident::all reads every physical row across expansion without relying on placements', async t => {
+    const app = await start(t);
+    assert.deepEqual(await allIncidents(app), []);
+
+    assert.equal((await app.insert('incident-41')).status, 200);
+    assert.deepEqual(await allIncidents(app), [{ id: 'incident-41' }]);
+
+    assert.equal((await app.insert('incident-40')).status, 200);
+    await app.update(expanded);
+    assert.equal((await app.insert('incident-45')).status, 200);
+    const env = await app.env();
+    await env.DIRECTORY.prepare("DELETE FROM _laravel_d1_record_placements WHERE record_key = 'incident-40'").run();
+
+    assert.deepEqual(await allIncidents(app), [
+        { id: 'incident-40' },
+        { id: 'incident-41' },
+        { id: 'incident-45' },
+    ]);
+    const placements = await env.DIRECTORY.prepare(
+        'SELECT record_key FROM _laravel_d1_record_placements ORDER BY record_key',
+    ).raw();
+    assert.deepEqual(placements, [['incident-41'], ['incident-45']]);
+    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
+});
+
+test('model reads hydrate nullable fields and compare non-leading keys byte for byte', async t => {
+    const app = await start(t);
+    assert.deepEqual(await allIncidents(app), []);
+    const env = await app.env();
+    for (const db of [env.DB_01, env.DB_02]) {
+        await db.prepare('ALTER TABLE incidents ADD COLUMN title TEXT').run();
+    }
+    await env.DB_01.prepare("INSERT INTO incidents VALUES ('A', 'One')").run();
+    await env.DB_02.prepare("INSERT INTO incidents VALUES ('a', NULL)").run();
+
+    assert.deepEqual(await allIncidents(app, '/api/incident-details'), [
+        { title: null, id: 'a' },
+        { title: 'One', id: 'A' },
+    ]);
+});
+
+test('a query error on the second shard discards models read from the first', async t => {
+    const app = await start(t);
+    assert.deepEqual(await allIncidents(app), []);
+    const env = await app.env();
+    await env.DB_01.prepare('INSERT INTO incidents VALUES (?)').bind('{"title":"First"}').run();
+    await env.DB_02.prepare("INSERT INTO incidents VALUES ('invalid-json')").run();
+    for (const db of [env.DB_01, env.DB_02]) {
+        await db.prepare("ALTER TABLE incidents ADD COLUMN title TEXT AS (json_extract(id, '$.title'))").run();
+    }
+    assert.deepEqual(await env.DB_01.prepare('SELECT title FROM incidents').raw(), [['First']]);
+    await assert.rejects(env.DB_02.prepare('SELECT title FROM incidents').raw(), /malformed JSON/);
+
+    const response = await app.get('/api/incident-details');
+
+    assert.equal(response.status, 500);
+});
+
+test('an ordered model query remains unsupported', async t => {
+    const app = await start(t);
+    assert.equal((await app.insert('incident-40')).status, 200);
+
+    const response = await app.get('/api/ordered-incidents');
+
+    assert.equal(response.status, 500);
+});
+
+for (const [problem, sql] of [
+    ['duplicate ID', "INSERT INTO incidents VALUES ('incident-40')"],
+    ['inconsistent schema on an empty shard', 'ALTER TABLE incidents ADD COLUMN extra TEXT'],
+    ['missing table', 'DROP TABLE incidents'],
+    ['changed owner', "UPDATE _laravel_d1_owner SET owner = 'replacement'"],
+    ['non-text ID', "INSERT INTO incidents VALUES (x'ABCD')"],
+    ['changed physical identity', "UPDATE _laravel_d1_identity SET identity = 'replacement'"],
+]) {
+    test('a warm model read fails on ' + problem, async t => {
+        const app = await start(t);
+        assert.equal((await app.insert('incident-40')).status, 200);
+        assert.deepEqual(await allIncidents(app), [{ id: 'incident-40' }]);
+        const env = await app.env();
+        await env.DB_02.prepare(sql).run();
+
+        const response = await app.get('/api/incidents');
+
+        assert.equal(response.status, 500);
+    });
+}
+
+test('a warm read notices a new directory publication before the first shard records it', async t => {
+    const app = await start(t);
+    assert.equal((await app.insert('incident-40')).status, 200);
+    const env = await app.env();
+    const layout = JSON.parse(await env.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards'));
+    layout.shards.push({ binding: 'DB_03', identity: 'other', partition_key: null });
+    layout.published_sizes.push(3);
+    await env.DIRECTORY.prepare('UPDATE _laravel_d1_table_topologies SET shards = ?').bind(JSON.stringify(layout)).run();
+
+    const response = await app.get('/api/incidents');
+
+    assert.equal(response.status, 500);
+});
+
+test('a deployment missing the appended binding can still find a mapped ID but cannot list a prefix', async t => {
+    const app = await start(t);
+    assert.equal((await app.insert('incident-40')).status, 200);
+    await app.update(expanded);
+    assert.equal((await app.insert('incident-45')).status, 200);
+
+    await app.update(initial);
+    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
+    assert.equal((await app.get('/api/incidents')).status, 500);
+
+    await app.update(expanded);
+    assert.deepEqual(await allIncidents(app), [{ id: 'incident-40' }, { id: 'incident-45' }]);
+});
+
 test('expansion preserves existing IDs and concurrent inserts create one physical row', async t => {
     const app = await start(t);
     for (const id of ['incident-40', 'incident-41']) {
@@ -435,6 +558,7 @@ test('a partial deployment cannot write an ID missing from a restored directory'
     const { app } = await restoreTwoShardDirectory(t);
     await app.update(initial);
     assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
+    assert.equal((await app.get('/api/incidents')).status, 500);
     assert.equal((await app.find('incident-45')).status, 500);
     assert.equal((await app.insert('incident-45')).status, 500);
 
@@ -778,6 +902,7 @@ test('warm logical routing rejects a replacement data binding under the same nam
     assert.equal((await app.insert('incident-41')).status, 200);
 
     const headers = { 'x-test-db_01': 'DB_03' };
+    assert.equal((await app.get('/api/incidents', { headers })).status, 500);
     assert.equal((await app.get('/api/incidents/incident-41', { headers })).status, 500);
     assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
 });
