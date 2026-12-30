@@ -98,12 +98,36 @@ pub(super) struct ShardMarker {
     pub(super) partition_key: Option<String>,
 }
 
+// A binding name can point to a different database after a warm deployment.
+// Only remember the identity after the selected database has migrated.
+pub(crate) struct BindingMigrations(Mutex<Option<JsValue>>);
+
+impl BindingMigrations {
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    pub(crate) async fn boot(
+        &self,
+        builder: ApplicationBuilder,
+        database: D1Database,
+    ) -> worker::Result<Application> {
+        let app = D1Migrations::boot_application(builder).await?;
+        let mut ready = initialization_guard(&self.0).await?;
+        if ready.as_ref() != Some(database.as_ref()) {
+            D1Migrations::new("d1").migrate(&app).await?;
+            *ready = Some(database.into());
+        }
+        Ok(app)
+    }
+}
+
 /// Routes each partition to a manually provisioned D1 database.
 /// Keep one router per isolate and a dedicated directory database.
 pub struct ShardedD1 {
     directory: &'static str,
     ready_directory: RefCell<Option<JsValue>>,
-    shards: Vec<(&'static str, Mutex<D1Migrations>)>,
+    shards: Vec<(&'static str, BindingMigrations)>,
 }
 
 impl ShardedD1 {
@@ -113,7 +137,7 @@ impl ShardedD1 {
             ready_directory: RefCell::new(None),
             shards: bindings
                 .iter()
-                .map(|&binding| (binding, Mutex::new(D1Migrations::new("d1"))))
+                .map(|&binding| (binding, BindingMigrations::new()))
                 .collect(),
         }
     }
@@ -130,7 +154,7 @@ impl ShardedD1 {
         Self::protect_default(env).await?;
         let database = Self::bound_database(env, name)?;
         let directory = self.directory(env).await?;
-        let mut migration = initialization_guard(migrations).await?;
+        let mut ready = initialization_guard(&migrations.0).await?;
 
         let owner = Self::directory_owner(&directory, "partitions").await?;
         let registered = Self::registered_shard(&directory, name).await?;
@@ -162,10 +186,11 @@ impl ShardedD1 {
         // A claim and the transition out of the allocation pool both use
         // conditional writes in the directory. Whichever commits first wins.
         let attempt = Self::begin_registration(&directory, &shard).await?;
-        *migration = D1Migrations::new("d1");
-        migration
+        *ready = None;
+        D1Migrations::new("d1")
             .boot(WorkerBindings::new(app, env).d1("d1", name)?.finish())
             .await?;
+        *ready = Some(database.into());
 
         // A slower, superseded registration must not undo a later failure.
         let result = directory
@@ -343,12 +368,7 @@ impl ShardedD1 {
         }
         let (name, migrations) = self.configured_shard(&shard.binding)?;
         let app = WorkerBindings::new(app, env).d1("d1", name)?.finish();
-        let app = D1Migrations::boot_application(app).await?;
-        initialization_guard(migrations)
-            .await?
-            .migrate(&app)
-            .await?;
-        Ok(app)
+        Ok(migrations.boot(app, database).await?)
     }
 
     pub async fn fetch(
@@ -371,7 +391,7 @@ impl ShardedD1 {
         Ok(())
     }
 
-    fn configured_shard(&self, binding: &str) -> Result<(&'static str, &Mutex<D1Migrations>)> {
+    fn configured_shard(&self, binding: &str) -> Result<(&'static str, &BindingMigrations)> {
         self.shards
             .iter()
             .find(|(name, _)| *name == binding && *name != self.directory)
@@ -383,9 +403,10 @@ impl ShardedD1 {
         env.d1(binding).map_err(|_| ShardedD1Error::MissingBinding)
     }
 
-    pub(crate) async fn check_default(env: &Env) -> Result<()> {
+    pub(crate) async fn check_default(env: &Env) -> Result<D1Database> {
         let database = Self::bound_database(env, "DB")?;
-        Self::check_unowned(&database).await
+        Self::check_unowned(&database).await?;
+        Ok(database)
     }
 
     pub(super) async fn check_unowned(database: &D1Database) -> Result<()> {
@@ -401,8 +422,8 @@ impl ShardedD1 {
         if !js_sys::Reflect::has(env, &"DB".into()).map_err(Error::from)? {
             return Ok(());
         }
-        Self::check_default(env).await?;
-        Self::bound_database(env, "DB")?
+        Self::check_default(env)
+            .await?
             .prepare(
                 "CREATE TABLE IF NOT EXISTS _laravel_d1_default (singleton INTEGER PRIMARY KEY)",
             )

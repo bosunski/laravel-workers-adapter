@@ -8,7 +8,7 @@ export default {
         if (topology) {
             overrides.D1_TABLE_SHARDS = JSON.parse(topology);
         }
-        for (const name of ['DIRECTORY', 'DB_01']) {
+        for (const name of ['DB', 'DIRECTORY', 'DB_01']) {
             const replacement = request.headers.get('x-test-' + name);
             if (replacement) {
                 overrides[name] = env[replacement];

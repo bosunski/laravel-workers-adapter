@@ -720,3 +720,16 @@ test('warm registration checks a changed directory before writing tenant metadat
     assert.equal((await app.post('/test/register/DB_02', { headers })).status, 409);
     assert.deepEqual(await tenantSnapshot(app, 'DB_01'), before);
 });
+
+test('warm starter migrates a replacement default database before serving it', async t => {
+    const app = await warmLogicalApp(t);
+    assert.equal((await app.get('/api/labels')).status, 200);
+
+    const response = await app.get('/api/labels', { headers: { 'x-test-db': 'DB_03' } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { batch_rejected: true, labels: 1, migrations: 1 });
+
+    const env = await app.env();
+    assert.deepEqual(await env.DB_03.prepare('SELECT count(*) FROM migrations').raw(), [[1]]);
+    assert.equal((await app.get('/api/labels')).status, 200);
+});

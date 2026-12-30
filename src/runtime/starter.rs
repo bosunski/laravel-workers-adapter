@@ -76,18 +76,19 @@ pub async fn serve(
     let bindings = crate::WorkerBindings::new(app, &env);
     #[cfg(feature = "d1-database")]
     let response = {
-        use crate::database::D1Migrations;
+        use crate::database::BindingMigrations;
         use std::rc::Rc;
 
         thread_local! {
-            static MIGRATIONS: Rc<D1Migrations> = Rc::new(D1Migrations::new("d1"));
+            static MIGRATIONS: Rc<BindingMigrations> = Rc::new(BindingMigrations::new());
         }
         // An ordinary starter can be rebound to a previously claimed shard
         // even when the deployment no longer configures logical sharding.
-        crate::database::ShardedD1::check_default(&env).await?;
+        let database = crate::database::ShardedD1::check_default(&env).await?;
         let app = bindings.d1("d1", "DB")?.finish();
         let app = crate::runtime::database::logical_d1::configure(app, &env)?;
-        MIGRATIONS.with(Rc::clone).fetch(app, request, env).await?
+        let app = MIGRATIONS.with(Rc::clone).boot(app, database).await?;
+        crate::runtime::http::incoming::route(app, request, env).await?
     };
     #[cfg(not(feature = "d1-database"))]
     let response = crate::fetch(bindings.finish(), request, env).await?;
