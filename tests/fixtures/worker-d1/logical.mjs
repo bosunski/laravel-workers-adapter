@@ -264,6 +264,73 @@ test('counts reject incomplete deployments', async t => {
     assert.equal((await sharded.get('/api/reports/counts')).status, 500);
 });
 
+test('filtered global pagination matches all Laravel page metadata and splits ties across pages', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    const expected = [[reports[4], reports[1]], [reports[3], reports[2]], [reports[0]], []];
+    for (const [index, rows] of expected.entries()) {
+        const path = 'page?page=' + (index + 1);
+        const baseline = await reportResponse(ordinary, path);
+        const page = await reportResponse(sharded, path);
+
+        assert.deepEqual(page, baseline);
+        assert.equal(page.total, 5);
+        assert.equal(page.last_page, 3);
+        assert.equal(page.current_page, index + 1);
+        assert.deepEqual(page.data, rows);
+    }
+});
+
+test('simple pagination fetches its extra row globally and stops at the last page', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    for (const number of [1, 2, 3]) {
+        const path = 'simple?page=' + number;
+        const baseline = await reportResponse(ordinary, path);
+        const page = await reportResponse(sharded, path);
+
+        assert.deepEqual(page, baseline);
+        assert.equal(page.next_page_url !== null, number < 3);
+    }
+});
+
+test('Laravel cursors round-trip across shards and keep tied priorities on adjacent pages', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    const first = await reportResponse(sharded, 'cursor');
+    assert.deepEqual(first, await reportResponse(ordinary, 'cursor'));
+    assert.deepEqual(first.data, [reports[4], reports[1]]);
+    assert.equal(typeof first.next_cursor, 'string');
+
+    const next = 'cursor?cursor=' + encodeURIComponent(first.next_cursor);
+    const second = await reportResponse(sharded, next);
+    assert.deepEqual(second, await reportResponse(ordinary, next));
+    assert.deepEqual(second.data, [reports[3], reports[2]]);
+    assert.equal(typeof second.prev_cursor, 'string');
+
+    const previous = 'cursor?cursor=' + encodeURIComponent(second.prev_cursor);
+    const back = await reportResponse(sharded, previous);
+    assert.deepEqual(back, await reportResponse(ordinary, previous));
+    assert.deepEqual(back.data, first.data);
+});
+
+test('pagination without an explicit order uses a stable text key across shards', async t => {
+    const { sharded } = await reportApps(t);
+    const rows = [];
+    for (const number of [1, 2, 3]) {
+        const page = await reportResponse(sharded, 'default-page?page=' + number);
+        rows.push(...page.data);
+    }
+
+    assert.deepEqual(rows, reports);
+});
+
+test('limit and offset apply once across all shards for both count and get', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    for (const app of [ordinary, sharded]) {
+        const result = await reportResponse(app, 'window');
+
+        assert.deepEqual(result, [2, [reports[2], reports[0]]]);
+    }
+});
+
 for (const [problem, sql] of [
     ['duplicate ID', "INSERT INTO incidents VALUES ('incident-40')"],
     ['inconsistent schema on an empty shard', 'ALTER TABLE incidents ADD COLUMN extra TEXT'],

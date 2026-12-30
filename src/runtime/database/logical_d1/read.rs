@@ -9,6 +9,43 @@ pub(super) struct Scan {
     pub(super) statement: SqliteStatement,
     order: Vec<Order>,
     count: bool,
+    window: Option<Window>,
+}
+
+struct Window {
+    offset: usize,
+    limit: usize,
+}
+
+impl Window {
+    fn parse(input: &str) -> Option<Self> {
+        let (limit, offset) = match input.split_once(" offset ") {
+            Some((limit, offset)) => (limit, page_size(offset)?),
+            None => (input, 0),
+        };
+        // SQLite emits LIMIT -1 for an offset without a limit.
+        let limit = if limit == "-1" {
+            usize::MAX
+        } else {
+            page_size(limit)?
+        };
+        Some(Self { offset, limit })
+    }
+
+    fn apply(&self, rows: &mut Vec<Vec<SqliteCell>>) {
+        rows.drain(..self.offset.min(rows.len()));
+        rows.truncate(self.limit);
+    }
+}
+
+// SQLite accepts signed 64-bit bounds. A larger-than-Wasm offset is past
+// the end of any in-memory result and must never wrap around to page one.
+fn page_size(input: &str) -> Option<usize> {
+    if !input.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let size = input.parse::<i64>().ok()?;
+    Some(usize::try_from(size).unwrap_or(usize::MAX))
 }
 
 struct Order {
@@ -23,18 +60,28 @@ impl Scan {
         key: usize,
         schema: &str,
     ) -> Result<(), DatabaseError> {
+        if !self.order.is_empty() || self.window.is_some() {
+            self.sort(result, key, schema)?;
+        }
+        if let Some(window) = &self.window {
+            window.apply(&mut result.rows);
+        }
         if self.count {
             // Count validated keys, so a duplicate on another shard cannot
             // silently inflate the scalar returned to the builder.
             let count = i64::try_from(result.rows.len()).map_err(binding_error)?;
             result.columns = vec!["aggregate".into()];
             result.rows = vec![vec![SqliteCell::Integer(count)]];
-            return Ok(());
         }
-        if self.order.is_empty() {
-            return Ok(());
-        }
+        Ok(())
+    }
 
+    fn sort(
+        &self,
+        result: &mut SqliteResponse,
+        key: usize,
+        schema: &str,
+    ) -> Result<(), DatabaseError> {
         // D1 returns values but no column collation. Never silently apply
         // binary order to a table that declares its own collating sequence.
         if schema
@@ -131,10 +178,30 @@ fn order_by(input: &str, prefix: &str) -> Option<Vec<Order>> {
 // D1 evaluates the expression, including SQLite's precedence and NULL handling.
 pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Option<Scan> {
     let source = format!(" from `{}`", topology.table);
-    let (fields, tail) = statement.sql.strip_prefix("select ")?.split_once(&source)?;
+    // Laravel wraps a limited count in a derived table. Unwrap only
+    // this exact builder shape and apply its window once, after merging.
+    let limited_count = statement
+        .sql
+        .strip_prefix("select count(*) as `aggregate` from (select null as `aggregate_value`");
+    let (fields, tail) = match limited_count {
+        Some(inner) => (
+            "*",
+            inner
+                .strip_prefix(&source)?
+                .strip_suffix(") as `aggregate_table`")?,
+        ),
+        None => statement.sql.strip_prefix("select ")?.split_once(&source)?,
+    };
+    let (tail, window) = match tail.split_once(" limit ") {
+        Some((tail, bounds)) => (tail, Some(Window::parse(bounds)?)),
+        None => (tail, None),
+    };
     let prefix = format!("`{}`.", topology.table);
-    let count = fields == "count(*) as `aggregate`";
-    if !count && fields != "*" && fields != format!("{prefix}*") {
+    let scalar = fields == "count(*) as `aggregate`";
+    if limited_count.is_some() && window.is_none() || scalar && window.is_some() {
+        return None;
+    }
+    if !scalar && fields != "*" && fields != format!("{prefix}*") {
         let mut columns = BTreeSet::new();
         let mut has_key = false;
         for field in fields.split(", ") {
@@ -150,11 +217,11 @@ pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Opt
     }
 
     let (tail, order) = match tail.split_once(" order by ") {
-        Some((tail, terms)) if !count => (tail, order_by(terms, &prefix)?),
+        Some((tail, terms)) if !scalar => (tail, order_by(terms, &prefix)?),
         Some(_) => return None,
         None => (tail, Vec::new()),
     };
-    let mut sql = if count {
+    let mut sql = if scalar {
         format!("select {prefix}`{}`{source}", topology.key)
     } else {
         format!("select {fields}{source}")
@@ -177,7 +244,8 @@ pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Opt
             bindings: statement.bindings,
         },
         order,
-        count,
+        count: scalar || limited_count.is_some(),
+        window,
     })
 }
 

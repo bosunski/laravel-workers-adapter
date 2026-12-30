@@ -216,6 +216,48 @@ async fn report_counts() -> laravel::Result<Json<[u64; 4]>> {
     Ok(Json([total, filtered, empty, table]))
 }
 
+async fn report_page() -> laravel::Result<Json<laravel::pagination::Paginator<Report>>> {
+    let page = Report::query()
+        .filter(Report::priority.ge(2))
+        .order_by(Report::priority.desc())
+        .order_by(Report::id.asc())
+        .paginate(2)
+        .await?;
+    Ok(Json(page))
+}
+
+async fn simple_page() -> laravel::Result<Json<laravel::pagination::SimplePaginator<Report>>> {
+    let page = Report::query()
+        .order_by(Report::id.desc())
+        .simple_paginate(2)
+        .await?;
+    Ok(Json(page))
+}
+
+async fn cursor_page() -> laravel::Result<Json<laravel::pagination::CursorPaginator<Report>>> {
+    let page = Report::query()
+        .filter(Report::priority.ge(2))
+        .order_by(Report::priority.desc())
+        .order_by(Report::id.asc())
+        .cursor_paginate(2)
+        .await?;
+    Ok(Json(page))
+}
+
+async fn default_page() -> laravel::Result<Json<laravel::pagination::Paginator<Report>>> {
+    Ok(Json(Report::query().paginate(2).await?))
+}
+
+async fn report_window() -> laravel::Result<Json<(u64, Vec<Report>)>> {
+    let query = Report::query()
+        .filter(Report::priority.ge(2))
+        .order_by(Report::priority.desc())
+        .order_by(Report::id.asc())
+        .limit(3)
+        .offset(3);
+    Ok(Json((query.count().await?, query.get().await?)))
+}
+
 async fn duplicate_columns() -> laravel::Result<String> {
     let result = connection("incident_store")?
         .query("insert into `incidents` (`ID`, `id`) values (?, ?)")
@@ -245,6 +287,11 @@ fn configure() -> ApplicationBuilder {
                 router.get("/reports/ordered", ordered_reports);
                 router.get("/reports/priorities", priorities);
                 router.get("/reports/counts", report_counts);
+                router.get("/reports/page", report_page);
+                router.get("/reports/simple", simple_page);
+                router.get("/reports/default-page", default_page);
+                router.get("/reports/cursor", cursor_page);
+                router.get("/reports/window", report_window);
                 router.get("/incidents/{id}", show_incident);
                 router.post("/incidents/{id}", store_incident);
                 for path in [
