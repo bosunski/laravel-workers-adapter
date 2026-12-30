@@ -78,12 +78,41 @@ impl Directory {
         Ok(())
     }
 
-    pub(super) async fn owner(&self, topology: &Topology) -> worker::Result<String> {
-        let scope = format!(
-            "table:{}:{}:{}",
-            self.connection, topology.table, topology.key
-        );
-        Ok(ShardedD1::directory_owner(&self.database, &scope).await?)
+    pub(super) async fn owner(
+        &self,
+        topology: &Topology,
+        first: &D1Database,
+    ) -> worker::Result<String> {
+        // A failed migration or key check can be retried before publication.
+        // Once published, load() enforces the stored key.
+        let scope = format!("table:{}:{}", self.connection, topology.table);
+        let owner = ShardedD1::directory_owner(&self.database, &scope).await?;
+
+        // Earlier drafts issued a different token for each attempted key. Only
+        // reuse a token recorded by both this directory and the first shard.
+        let legacy = self
+            .database
+            .prepare("SELECT owner FROM _laravel_d1_owners WHERE scope GLOB ?1 || ':*'")
+            .bind(&[scope.as_str().into()])?
+            .raw::<String>()
+            .await?;
+        if legacy.is_empty() {
+            return Ok(owner);
+        }
+
+        let marker = first.prepare(
+            "SELECT 1 AS present FROM sqlite_schema WHERE type = 'table' AND name = '_laravel_d1_owner'",
+        ).first::<u32>(Some("present")).await?;
+        if marker.is_some()
+            && let Some(claim) = first
+                .prepare("SELECT owner FROM _laravel_d1_owner WHERE singleton = 1")
+                .first::<String>(Some("owner"))
+                .await?
+            && legacy.iter().flatten().any(|token| token == &claim)
+        {
+            return Ok(claim);
+        }
+        Ok(owner)
     }
 
     pub(super) async fn load(

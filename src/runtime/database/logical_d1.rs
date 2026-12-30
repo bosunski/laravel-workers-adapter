@@ -112,7 +112,10 @@ async fn prepare_shards(
     databases: &[D1Sqlite],
 ) -> laravel::Result<Layout> {
     directory.bootstrap().await.map_err(binding_error)?;
-    let owner = directory.owner(topology).await.map_err(binding_error)?;
+    let owner = directory
+        .owner(topology, databases[0].database())
+        .await
+        .map_err(binding_error)?;
     let ledger = app.resolve::<Migrations>().await?;
     let catalog = ledger.for_connection(&topology.connection, false);
     let manager = DatabaseManager::new(&app.config().database, &app.config().app.base_path);
@@ -222,7 +225,7 @@ struct LogicalTable {
 impl LogicalTable {
     async fn run(
         &self,
-        statement: SqliteStatement,
+        mut statement: SqliteStatement,
         returns_rows: bool,
     ) -> Result<SqliteResponse, DatabaseError> {
         let operation = self.operation(&statement).ok_or_else(|| {
@@ -253,6 +256,11 @@ impl LogicalTable {
             None => original,
         };
         verify(shard.query.database(), &shard.identity).await?;
+        // The column can default to NOCASE even when its primary-key index is BINARY.
+        // Only a validated equality predicate reaches this point.
+        if matches!(operation, Operation::Find(_)) {
+            statement.sql = statement.sql.replacen(" = ?", " COLLATE BINARY = ?", 1);
+        }
         if returns_rows {
             shard.query.query(statement).await
         } else {
@@ -273,7 +281,7 @@ impl LogicalTable {
         verify(shard.query.database(), &shard.identity).await?;
         // Rows written by the original fixed-layout adapter have no directory entry.
         let sql = format!(
-            "select 1 as present from `{}` where `{}` = ?1",
+            "select 1 as present from `{}` where `{}` COLLATE BINARY = ?1",
             self.table, self.key
         );
         shard
