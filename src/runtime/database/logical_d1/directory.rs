@@ -78,18 +78,14 @@ impl Directory {
         Ok(())
     }
 
-    pub(super) async fn owner(
-        &self,
-        topology: &Topology,
-        first: &D1Database,
-    ) -> worker::Result<String> {
-        // A failed migration or key check can be retried before publication.
-        // Once published, load() enforces the stored key.
-        let scope = format!("table:{}:{}", self.connection, topology.table);
+    pub(super) async fn owner(&self, first: &D1Database) -> worker::Result<String> {
+        // The directory and connection own the shards. Only publication fixes
+        // the table and key, which load() checks on subsequent deployments.
+        let scope = format!("table:{}", self.connection);
         let owner = ShardedD1::directory_owner(&self.database, &scope).await?;
 
-        // Earlier drafts issued a different token for each attempted key. Only
-        // reuse a token recorded by both this directory and the first shard.
+        // Earlier drafts scoped tokens to the table or to the table and key.
+        // Reuse a token only if the directory and first shard agree.
         let legacy = self
             .database
             .prepare("SELECT owner FROM _laravel_d1_owners WHERE scope GLOB ?1 || ':*'")

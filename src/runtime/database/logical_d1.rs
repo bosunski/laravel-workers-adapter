@@ -113,7 +113,7 @@ async fn prepare_shards(
 ) -> laravel::Result<Layout> {
     directory.bootstrap().await.map_err(binding_error)?;
     let owner = directory
-        .owner(topology, databases[0].database())
+        .owner(databases[0].database())
         .await
         .map_err(binding_error)?;
     let ledger = app.resolve::<Migrations>().await?;

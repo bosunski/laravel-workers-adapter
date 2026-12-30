@@ -224,45 +224,62 @@ test('lookups and legacy placement compare IDs byte for byte even on a NOCASE co
     assert.deepEqual(await ids(env.DB_03), [['INCIDENT-41']]);
 });
 
-test('correcting an unpublished key keeps ownership and permits a retry', async t => {
-    const typo = structuredClone(initial);
-    typo.vars.D1_TABLE_SHARDS.key = 'idd';
-    const app = await start(t, typo);
-    assert.equal((await app.insert('incident-40')).status, 500);
-    const original = await app.env();
-    assert.deepEqual(await original.DIRECTORY.prepare('SELECT * FROM _laravel_d1_table_topologies').raw(), []);
-    const identity = await original.DB_01.prepare('SELECT identity FROM _laravel_d1_identity').first('identity');
-    assert.equal(typeof identity, 'string');
+for (const [field, invalid] of [['key', 'idd'], ['table', 'incdents']]) {
+    test('correcting an unpublished ' + field + ' keeps ownership and permits a retry', async t => {
+        const typo = structuredClone(initial);
+        typo.vars.D1_TABLE_SHARDS[field] = invalid;
+        const app = await start(t, typo);
+        assert.equal((await app.insert('incident-40')).status, 500);
+        const original = await app.env();
+        assert.deepEqual(await original.DIRECTORY.prepare('SELECT * FROM _laravel_d1_table_topologies').raw(), []);
+        const identity = await original.DB_01.prepare('SELECT identity FROM _laravel_d1_identity').first('identity');
+        assert.equal(typeof identity, 'string');
 
-    assert.equal((await app.post('/test/register/DB_01')).status, 409);
-    await app.update(withEmptyDirectory());
-    assert.equal((await app.insert('incident-40')).status, 500);
+        assert.equal((await app.post('/test/register/DB_01')).status, 409);
+        await app.update(withEmptyDirectory());
+        assert.equal((await app.insert('incident-40')).status, 500);
 
-    await app.update(initial);
-    assert.equal((await app.insert('incident-40')).status, 200);
-    const env = await app.env();
-    assert.equal(await env.DB_01.prepare('SELECT identity FROM _laravel_d1_identity').first('identity'), identity);
-    assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
+        const foreign = structuredClone(initial);
+        foreign.vars.D1_TABLE_SHARDS.connection = 'other_store';
+        await app.update(foreign);
+        assert.equal((await app.insert('incident-40')).status, 500);
 
-    await app.update(typo);
-    assert.equal((await app.find('incident-40')).status, 500);
-});
+        await app.update(initial);
+        assert.equal((await app.insert('incident-40')).status, 200);
+        const env = await app.env();
+        assert.equal(await env.DB_01.prepare('SELECT identity FROM _laravel_d1_identity').first('identity'), identity);
+        const published = await env.DIRECTORY.prepare(
+            'SELECT connection, table_name, key_column FROM _laravel_d1_table_topologies',
+        ).raw();
+        assert.deepEqual(published, [['incident_store', 'incidents', 'id']]);
+        assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
 
-test('a failed retry from the key-scoped prototype keeps the original shard owner', async t => {
-    const typo = structuredClone(initial);
-    typo.vars.D1_TABLE_SHARDS.key = 'idd';
-    const app = await start(t, typo);
-    assert.equal((await app.insert('incident-40')).status, 500);
-    const original = await app.env();
+        await app.update(typo);
+        assert.equal((await app.find('incident-40')).status, 500);
+    });
+}
 
-    // The old retry recorded another owner but could not take over either shard.
-    await original.DIRECTORY.batch([
-        original.DIRECTORY.prepare("UPDATE _laravel_d1_owners SET scope = 'table:incident_store:incidents:idd'"),
-        original.DIRECTORY.prepare("INSERT INTO _laravel_d1_owners (rowid, scope, owner) VALUES (-1, 'table:incident_store:incidents:id', 'unused')"),
-    ]);
+for (const [field, invalid, claimed, unused] of [
+    ['key', 'idd', 'table:incident_store:incidents:idd', 'table:incident_store:incidents:id'],
+    ['table', 'incdents', 'table:incident_store:incdents', 'table:incident_store:incidents'],
+]) {
+    test('a retry from the ' + field + '-scoped prototype keeps the original shard owner', async t => {
+        const typo = structuredClone(initial);
+        typo.vars.D1_TABLE_SHARDS[field] = invalid;
+        const app = await start(t, typo);
+        assert.equal((await app.insert('incident-40')).status, 500);
+        const original = await app.env();
 
-    await app.update(initial);
-    assert.equal((await app.insert('incident-40')).status, 200);
-    const env = await app.env();
-    assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
-});
+        // The old retry recorded another owner but could not take over either shard.
+        await original.DIRECTORY.batch([
+            original.DIRECTORY.prepare('UPDATE _laravel_d1_owners SET scope = ?').bind(claimed),
+            original.DIRECTORY.prepare("INSERT INTO _laravel_d1_owners (rowid, scope, owner) VALUES (-1, ?, 'unused')")
+                .bind(unused),
+        ]);
+
+        await app.update(initial);
+        assert.equal((await app.insert('incident-40')).status, 200);
+        const env = await app.env();
+        assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
+    });
+}
