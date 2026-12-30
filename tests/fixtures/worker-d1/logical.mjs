@@ -593,3 +593,81 @@ test('a rollback before registration still detects an owner on a configured data
     assert.deepEqual(await env.DB_02.prepare('SELECT partition_key FROM _laravel_d1_identity').raw(), [[null]]);
     assert.deepEqual(await env.DB_01.prepare('SELECT key, value FROM labels').raw(), [['shared-id', 'private']]);
 });
+
+async function coldBurst(request) {
+    const responses = await Promise.all(Array.from({ length: 16 }, (_, index) => request(index)));
+    assert.deepEqual(responses.map(response => response.status), Array(16).fill(200));
+    return Promise.all(responses.map(response => response.json()));
+}
+
+function revision(config, number) {
+    const next = structuredClone(config);
+    next.vars.REVISION = String(number);
+    return next;
+}
+
+test('concurrent cold logical reads complete after every restart', { timeout: 60000 }, async t => {
+    const app = await start(t);
+    for (let run = 0; run < 8; run++) {
+        await app.update(revision(initial, run));
+        const rows = await coldBurst(() => app.find('missing'));
+        assert.deepEqual(rows, Array(16).fill(null));
+    }
+});
+
+test('concurrent cold logical inserts apply fresh migrations once', { timeout: 30000 }, async t => {
+    const app = await start(t);
+    const rows = await coldBurst(index => app.insert('cold-' + index));
+    assert.deepEqual(rows, Array.from({ length: 16 }, (_, index) => ({ id: 'cold-' + index })));
+    const env = await app.env();
+    for (const db of [env.DB_01, env.DB_02]) {
+        assert.deepEqual(await db.prepare('SELECT count(*) FROM migrations').raw(), [[1]]);
+    }
+});
+
+test('concurrent cold partition opens return the assigned row after every restart', { timeout: 60000 }, async t => {
+    const app = await assignedPartition(t);
+    for (let run = 0; run < 8; run++) {
+        await app.update(revision(partitionsOnly(), run));
+        const rows = await coldBurst(() => app.get('/api/shards/expanded/acme'));
+        assert.deepEqual(rows, Array(16).fill({ key: 'shared-id', value: 'private' }));
+    }
+});
+
+function tenantDirectory(config) {
+    const rebound = structuredClone(config);
+    rebound.d1_databases.find(db => db.binding === 'DIRECTORY').database_id =
+        rebound.d1_databases.find(db => db.binding === 'DB_01').database_id;
+    return rebound;
+}
+
+async function tenantSnapshot(app) {
+    const env = await app.env();
+    return {
+        schema: await env.DIRECTORY.prepare('SELECT name, sql FROM sqlite_schema ORDER BY name').raw(),
+        labels: await env.DIRECTORY.prepare('SELECT key, value FROM labels').raw(),
+    };
+}
+
+test('partition routing rejects an owned directory before any directory writes', async t => {
+    const app = await assignedPartition(t);
+    await app.update(tenantDirectory(partitionsOnly()));
+    const before = await tenantSnapshot(app);
+    assert.deepEqual(before.labels, [['shared-id', 'private']]);
+
+    assert.equal((await app.get('/api/shards/expanded/acme')).status, 409);
+    assert.equal((await app.post('/test/register/DB_02')).status, 409);
+    assert.deepEqual(await tenantSnapshot(app), before);
+});
+
+test('logical routing rejects an owned directory with unrelated fresh data bindings', async t => {
+    const app = await assignedPartition(t);
+    const next = tenantDirectory(expanded);
+    next.vars.D1_TABLE_SHARDS.bindings = ['DB_02', 'DB_03'];
+    await app.update(next);
+    const before = await tenantSnapshot(app);
+    assert.deepEqual(before.labels, [['shared-id', 'private']]);
+
+    assert.equal((await app.insert('incident-40')).status, 500);
+    assert.deepEqual(await tenantSnapshot(app), before);
+});

@@ -137,10 +137,22 @@ impl D1Migrations {
     }
 
     pub async fn boot(&self, builder: ApplicationBuilder) -> worker::Result<Application> {
+        let app = Self::boot_application(builder).await?;
+        self.migrate(&app).await?;
+        Ok(app)
+    }
+
+    pub(super) async fn boot_application(
+        builder: ApplicationBuilder,
+    ) -> worker::Result<Application> {
         let app = with_workers_fetch(builder)
             .try_create()
             .map_err(worker_error)?;
         app.boot().await.map_err(worker_error)?;
+        Ok(app)
+    }
+
+    pub(super) async fn migrate(&self, app: &Application) -> worker::Result<()> {
         if !self.migrated.get() {
             app.scope(async || {
                 let catalog = laravel::resolve::<Migrations>().await?;
@@ -160,7 +172,7 @@ impl D1Migrations {
             .map_err(worker_error)?;
             self.migrated.set(true);
         }
-        Ok(app)
+        Ok(())
     }
 
     /// Prepare the primary schema before forwarding a request to another runtime.

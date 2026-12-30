@@ -133,6 +133,7 @@ impl Directory {
     }
 
     pub(super) async fn bootstrap(&self) -> worker::Result<()> {
+        ShardedD1::check_unowned(&self.database).await?;
         self.database
             .batch(vec![
                 self.database.prepare(

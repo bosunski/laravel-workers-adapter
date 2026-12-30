@@ -1,12 +1,35 @@
-use std::{cell::Cell, collections::BTreeMap};
+use std::{cell::Cell, collections::BTreeMap, time::Duration};
 
-use futures_util::lock::Mutex;
+use futures_util::lock::{Mutex, MutexGuard};
 use laravel::{Application, foundation::ApplicationBuilder};
 use serde::{Deserialize, Serialize};
 use worker::{D1Database, Env, Error, HttpRequest, Response};
 
 use super::D1Migrations;
 use crate::WorkerBindings;
+
+// A mutex waiter can be woken in the releasing request's I/O context.
+// Keep each contending request alive with its own timer instead. Bound the
+// wait so a stalled initializer cannot hang subsequent requests indefinitely.
+pub(super) async fn initialization_guard<T>(state: &Mutex<T>) -> worker::Result<MutexGuard<'_, T>> {
+    let mut delay = 1;
+    let mut remaining = 15_000;
+    loop {
+        if let Some(guard) = state.try_lock() {
+            return Ok(guard);
+        }
+        if remaining == 0 {
+            return Err(Error::RustError(
+                "Timed out waiting for D1 initialization".into(),
+            ));
+        }
+
+        let wait = delay.min(remaining);
+        worker::Delay::from(Duration::from_millis(wait)).await;
+        remaining -= wait;
+        delay = (delay * 2).min(100);
+    }
+}
 
 #[derive(Debug)]
 pub enum ShardedD1Error {
@@ -106,7 +129,7 @@ impl ShardedD1 {
         Self::protect_default(env).await?;
         let database = Self::bound_database(env, name)?;
         let directory = self.directory(env).await?;
-        let mut migration = migrations.lock().await;
+        let mut migration = initialization_guard(migrations).await?;
 
         let owner = Self::directory_owner(&directory, "partitions").await?;
         let registered = Self::registered_shard(&directory, name).await?;
@@ -319,7 +342,12 @@ impl ShardedD1 {
         }
         let (name, migrations) = self.configured_shard(&shard.binding)?;
         let app = WorkerBindings::new(app, env).d1("d1", name)?.finish();
-        Ok(migrations.lock().await.boot(app).await?)
+        let app = D1Migrations::boot_application(app).await?;
+        initialization_guard(migrations)
+            .await?
+            .migrate(&app)
+            .await?;
+        Ok(app)
     }
 
     pub async fn fetch(
@@ -356,7 +384,11 @@ impl ShardedD1 {
 
     pub(crate) async fn check_default(env: &Env) -> Result<()> {
         let database = Self::bound_database(env, "DB")?;
-        if Self::marker(&database).await?.is_some() {
+        Self::check_unowned(&database).await
+    }
+
+    pub(super) async fn check_unowned(database: &D1Database) -> Result<()> {
+        if Self::marker(database).await?.is_some() {
             return Err(ShardedD1Error::IdentityMismatch);
         }
         Ok(())
@@ -381,6 +413,7 @@ impl ShardedD1 {
     async fn directory(&self, env: &Env) -> Result<D1Database> {
         let directory = Self::bound_database(env, self.directory)?;
         if !self.directory_ready.get() {
+            Self::check_unowned(&directory).await?;
             directory
                 .batch(vec![
                     directory.prepare(

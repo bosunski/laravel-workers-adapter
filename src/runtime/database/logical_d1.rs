@@ -21,7 +21,7 @@ use worker::{
 
 use super::{
     D1Sqlite, binding_error,
-    sharded_d1::{ShardMarker, ShardedD1},
+    sharded_d1::{ShardMarker, ShardedD1, initialization_guard},
 };
 
 #[derive(Deserialize)]
@@ -74,7 +74,7 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
                 topology.connection.clone(),
             );
             let cache = INITIALIZED.with(Rc::clone);
-            let mut cached = cache.lock().await;
+            let mut cached = initialization_guard(&cache).await.map_err(binding_error)?;
             let layout = match cached.as_ref() {
                 Some(layout) => layout,
                 None => {
@@ -92,6 +92,8 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
                     identity: identity.clone(),
                 })
                 .collect();
+            let published_sizes = layout.published_sizes.clone();
+            drop(cached);
             app.resolve::<DatabaseManager>().await?.add_sqlite_binding(
                 &topology.connection,
                 ConnectionConfig::new(format!("d1://{}", topology.connection)),
@@ -100,7 +102,7 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
                     key: topology.key,
                     shards,
                     directory,
-                    published_sizes: layout.published_sizes.clone(),
+                    published_sizes,
                 },
             );
             Ok::<_, laravel::Error>(())
