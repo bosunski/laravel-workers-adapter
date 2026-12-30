@@ -117,6 +117,79 @@ test('a query error on the second shard discards models read from the first', as
     assert.equal(response.status, 500);
 });
 
+const reports = [
+    { id: 'incident-40', title: '50% down', priority: 2 },
+    { id: 'incident-41', title: '500 errors', priority: 10 },
+    { id: 'incident-45', title: null, priority: 4 },
+    { id: 'incident-46', title: '50% down', priority: 10 },
+    { id: 'incident-47', title: null, priority: 11 },
+    { id: 'incident-48', title: 'retry', priority: 1 },
+];
+
+// Run the same routes with just the Laravel connection binding changed.
+async function reportApps(t) {
+    const single = partitionsOnly();
+    single.vars.TEST_SINGLE_DATABASE = '1';
+    const ordinary = await start(t, single);
+    const sharded = await start(t);
+    for (const app of [ordinary, sharded]) {
+        assert.equal((await app.insert('incident-40')).status, 200);
+        assert.equal((await app.insert('incident-41')).status, 200);
+    }
+
+    await sharded.update(expanded);
+    for (const app of [ordinary, sharded]) {
+        for (const report of reports.slice(2)) {
+            assert.equal((await app.insert(report.id)).status, 200);
+        }
+    }
+
+    const { DB } = await ordinary.env();
+    const { DB_01, DB_02, DB_03 } = await sharded.env();
+    for (const db of [DB, DB_01, DB_02, DB_03]) {
+        await db.batch([
+            db.prepare('ALTER TABLE incidents ADD COLUMN title TEXT'),
+            db.prepare('ALTER TABLE incidents ADD COLUMN priority INTEGER NOT NULL DEFAULT 0'),
+            ...reports.map(({ id, title, priority }) =>
+                db.prepare('UPDATE incidents SET title = ?, priority = ? WHERE id = ?').bind(title, priority, id)),
+        ]);
+    }
+    return { ordinary, sharded };
+}
+
+test('grouped model filters, ranges, nullable fields and IN match one database after expansion', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    for (const app of [ordinary, sharded]) {
+        const filtered = await allIncidents(app, '/api/reports/filtered');
+        const selected = await allIncidents(app, '/api/reports/selected');
+
+        assert.deepEqual(filtered, [reports[0], reports[2], reports[3]]);
+        assert.deepEqual(selected, [reports[0], reports[1]]);
+    }
+});
+
+test('the ordinary table builder returns the same filtered models', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    for (const app of [ordinary, sharded]) {
+        const rows = await allIncidents(app, '/api/reports/table');
+
+        assert.deepEqual(rows, [reports[1], reports[3], reports[4]]);
+    }
+});
+
+test('text searches bind SQL punctuation and escape LIKE wildcards', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    for (const app of [ordinary, sharded]) {
+        const response = await app.post('/api/reports/search', {
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify("%' OR 1 = 1 --"),
+        });
+
+        assert.equal(response.status, 200);
+        assert.deepEqual(await response.json(), []);
+    }
+});
+
 test('an ordered model query remains unsupported', async t => {
     const app = await start(t);
     assert.equal((await app.insert('incident-40')).status, 200);

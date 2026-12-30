@@ -1,4 +1,5 @@
 mod directory;
+mod read;
 
 use std::{collections::BTreeSet, rc::Rc};
 
@@ -268,11 +269,14 @@ struct Shard {
 }
 
 impl Shard {
-    async fn read_models(&self, sql: &str) -> Result<SqliteResponse, DatabaseError> {
+    async fn read_models(
+        &self,
+        statement: &SqliteStatement,
+    ) -> Result<SqliteResponse, DatabaseError> {
         self.query
             .query(SqliteStatement {
-                sql: sql.to_owned(),
-                bindings: Vec::new(),
+                sql: statement.sql.clone(),
+                bindings: statement.bindings.clone(),
             })
             .await
     }
@@ -291,13 +295,14 @@ impl LogicalTable {
         mut statement: SqliteStatement,
         returns_rows: bool,
     ) -> Result<SqliteResponse, DatabaseError> {
-        if returns_rows && self.is_model_scan(&statement) {
-            return self.scan(&statement.sql).await;
-        }
-
-        let operation = self.operation(&statement).ok_or_else(|| {
-            binding_error("Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups and unfiltered model reads")
-        })?;
+        let Some(operation) = self.operation(&statement) else {
+            if returns_rows && let Some(scan) = read::model_scan(&self.topology, statement) {
+                return self.scan(&scan).await;
+            }
+            return Err(binding_error(
+                "Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups and simple model filters",
+            ));
+        };
         let key = operation.key();
         let hash = stable_hash(key);
         let shard = match self.directory.lookup(key).await.map_err(binding_error)? {
@@ -336,36 +341,6 @@ impl LogicalTable {
         }
     }
 
-    // Model::all() selects the model's qualified columns, which may be a
-    // subset of the physical table. Require its key exactly once.
-    fn is_model_scan(&self, statement: &SqliteStatement) -> bool {
-        if !statement.bindings.is_empty() {
-            return false;
-        }
-        let table = &self.topology.table;
-        let Some(fields) = statement
-            .sql
-            .strip_prefix("select ")
-            .and_then(|sql| sql.strip_suffix(&format!(" from `{table}`")))
-        else {
-            return false;
-        };
-
-        let prefix = format!("`{table}`.");
-        let mut columns = BTreeSet::new();
-        let mut has_key = false;
-        for field in fields.split(", ") {
-            let Some(name) = field.strip_prefix(&prefix).and_then(column_name) else {
-                return false;
-            };
-            if !columns.insert(name.to_ascii_lowercase()) {
-                return false;
-            }
-            has_key |= name == self.topology.key;
-        }
-        has_key
-    }
-
     // A warm isolate can predate an expansion. A restored directory can
     // also lag the layout recorded on the first shard (or vice versa).
     async fn verify_layout(&self) -> Result<(), DatabaseError> {
@@ -385,13 +360,13 @@ impl LogicalTable {
             || recorded.is_none_or(|history| history.shards != live.shards)
         {
             return Err(binding_error(
-                "A full model read requires the complete published D1 layout",
+                "A model scan requires the complete published D1 layout",
             ));
         }
         Ok(())
     }
 
-    async fn scan(&self, sql: &str) -> Result<SqliteResponse, DatabaseError> {
+    async fn scan(&self, statement: &SqliteStatement) -> Result<SqliteResponse, DatabaseError> {
         let (first, rest) = self
             .shards
             .split_first()
@@ -406,7 +381,7 @@ impl LogicalTable {
         let schema = validated_schema(first.query.database(), &self.topology)
             .await
             .map_err(binding_error)?;
-        let mut result = first.read_models(sql).await?;
+        let mut result = first.read_models(statement).await?;
         for shard in rest {
             let database = shard.query.database();
             if verified_owner(database, &shard.identity).await? != owner {
@@ -419,7 +394,7 @@ impl LogicalTable {
                 return Err(binding_error("D1 shard table definitions differ"));
             }
 
-            let response = shard.read_models(sql).await?;
+            let response = shard.read_models(statement).await?;
             if result.columns != response.columns {
                 return Err(binding_error("D1 shard result columns differ"));
             }

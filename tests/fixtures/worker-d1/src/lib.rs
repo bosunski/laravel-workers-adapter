@@ -6,11 +6,12 @@ use laravel::axum::extract::Path;
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::{create, model};
 use laravel::{
-    db::{SqliteCell, SqliteStatement, connection, migrations, table, values},
+    db::{SqliteCell, SqliteStatement, col, connection, migrations, table, values},
     prelude::*,
 };
 use laravel_workers::{
-    database::{ShardedD1, ShardedD1Error},
+    WorkerBindings,
+    database::{D1Migrations, ShardedD1, ShardedD1Error},
     starter,
 };
 use worker::{Context, Env, HttpRequest, Response, event};
@@ -27,6 +28,16 @@ async fn fetch(request: HttpRequest, env: Env, _: Context) -> worker::Result<Res
     let path = request.uri().path().to_owned();
     let origin = starter::request_origin(&request)?;
     let app = starter::configure(configure(), &env, &origin)?;
+    if env.var("TEST_SINGLE_DATABASE").is_ok() {
+        let app = WorkerBindings::new(app, &env)
+            .d1("incident_store", "DB")?
+            .finish();
+        return D1Migrations::new("incident_store")
+            .fetch(app, request, env)
+            .await?
+            .try_into();
+    }
+
     let shards = SHARDS.with(Rc::clone);
     if let Some(binding) = path.strip_prefix("/test/register-broken/") {
         // This migration catalog cannot succeed on the selected fresh shard.
@@ -121,6 +132,51 @@ async fn list_details() -> laravel::Result<Json<Vec<IncidentDetails>>> {
     Ok(Json(IncidentDetails::all().await?))
 }
 
+#[model(table = "incidents", connection = "incident_store")]
+struct Report {
+    #[key]
+    id: String,
+    title: Option<String>,
+    priority: i64,
+}
+
+async fn filtered_reports() -> laravel::Result<Json<Vec<Report>>> {
+    let reports = Report::query()
+        .filter(Report::priority.between(2, 10))
+        .filter(Report::title.contains("50%") | Report::title.is_null())
+        .get()
+        .await?;
+    Ok(Json(reports))
+}
+
+async fn selected_reports() -> laravel::Result<Json<Vec<Report>>> {
+    let reports = Report::query()
+        .filter(Report::id.is_in(["incident-40", "incident-41", "incident-45"]))
+        .filter(Report::priority.ge(2))
+        .filter(!Report::title.is_null())
+        .get()
+        .await?;
+    Ok(Json(reports))
+}
+
+async fn table_reports() -> laravel::Result<Json<Vec<Report>>> {
+    let reports = connection("incident_store")?
+        .table("incidents")
+        .filter(col("priority").ge(10))
+        .get()
+        .await?;
+    Ok(Json(reports))
+}
+
+async fn search_reports(Json(text): Json<String>) -> laravel::Result<Json<Vec<Report>>> {
+    Ok(Json(
+        Report::query()
+            .filter(Report::title.contains(text))
+            .get()
+            .await?,
+    ))
+}
+
 async fn ordered_incidents() -> laravel::Result<Json<Vec<Incident>>> {
     Ok(Json(
         Incident::query()
@@ -152,6 +208,10 @@ fn configure() -> ApplicationBuilder {
                 router.post("/duplicate-columns", duplicate_columns);
                 router.get("/incidents", list_incidents);
                 router.get("/incident-details", list_details);
+                router.get("/reports/filtered", filtered_reports);
+                router.get("/reports/selected", selected_reports);
+                router.get("/reports/table", table_reports);
+                router.post("/reports/search", search_reports);
                 router.get("/ordered-incidents", ordered_incidents);
                 router.get("/incidents/{id}", show_incident);
                 router.post("/incidents/{id}", store_incident);
