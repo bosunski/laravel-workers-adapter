@@ -96,14 +96,32 @@ test('replacing the directory blocks reads and writes until the original is rest
     assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
 });
 
+function directoryOnThirdShard() {
+    const mistaken = structuredClone(expanded);
+    const third = mistaken.d1_databases.find(db => db.binding === 'DB_03');
+    mistaken.d1_databases.find(db => db.binding === 'DIRECTORY').database_id = third.database_id;
+    return mistaken;
+}
+
+test('fresh setup detects a directory alias before claiming any shard', async t => {
+    const app = await start(t, directoryOnThirdShard());
+    assert.equal((await app.insert('incident-45')).status, 500);
+    const rejected = await app.env();
+    for (const db of [rejected.DB_01, rejected.DB_02, rejected.DB_03]) {
+        assert.deepEqual(await db.prepare("SELECT name FROM sqlite_schema WHERE name != '_cf_KV'").raw(), []);
+    }
+
+    await app.update(expanded);
+    assert.equal((await app.insert('incident-45')).status, 200);
+    const corrected = await app.env();
+    assert.deepEqual(await ids(corrected.DB_03), [['incident-45']]);
+});
+
 test('a rejected directory leaves the third shard empty for a corrected expansion', async t => {
     const app = await start(t);
     assert.equal((await app.insert('incident-40')).status, 200);
 
-    const mistaken = structuredClone(expanded);
-    const third = mistaken.d1_databases.find(db => db.binding === 'DB_03');
-    mistaken.d1_databases.find(db => db.binding === 'DIRECTORY').database_id = third.database_id;
-    await app.update(mistaken);
+    await app.update(directoryOnThirdShard());
     assert.equal((await app.insert('incident-45')).status, 500);
     const rejected = await app.env();
     assert.deepEqual(await rejected.DB_03.prepare("SELECT name FROM sqlite_schema WHERE name != '_cf_KV'").raw(), []);
@@ -178,7 +196,7 @@ for (const definition of [
     });
 }
 
-test('only the original directory can adopt shards from the fixed-layout prototype', async t => {
+async function fixedLayout(t) {
     const app = await start(t);
     assert.equal((await app.insert('incident-40')).status, 200);
     const original = await app.env();
@@ -193,6 +211,20 @@ test('only the original directory can adopt shards from the fixed-layout prototy
     ]);
     await original.DB_01.prepare('DROP TABLE _laravel_d1_owner').run();
     await original.DB_02.prepare('DROP TABLE _laravel_d1_owner').run();
+    return app;
+}
+
+test('rejected partition registration does not prevent fixed-layout adoption', async t => {
+    const app = await fixedLayout(t);
+    assert.equal((await app.post('/test/register/DB_01')).status, 409);
+
+    await app.update(expanded);
+    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
+    assert.equal((await app.insert('incident-45')).status, 200);
+});
+
+test('only the original directory can adopt shards from the fixed-layout prototype', async t => {
+    const app = await fixedLayout(t);
 
     await app.update(withEmptyDirectory());
     assert.equal((await app.insert('incident-40')).status, 500);

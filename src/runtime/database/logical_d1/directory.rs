@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use worker::{D1Database, Error, send::SendWrapper};
 
-use super::super::ShardedD1Error;
+use super::super::{D1Sqlite, ShardedD1Error};
 use super::{ShardMarker, ShardedD1, Topology};
 
 #[derive(Deserialize, Serialize)]
@@ -135,13 +135,13 @@ impl Directory {
 
     pub(super) async fn bootstrap(
         &self,
-        first: &D1Database,
+        databases: &[D1Sqlite],
         topology: &Topology,
     ) -> worker::Result<String> {
         ShardedD1::check_unowned(&self.database).await?;
         // A mistaken directory may be the next empty shard. Verify the existing
         // claim before creating any metadata that would prevent a corrected retry.
-        let owner = self.owner(first, topology).await?;
+        let owner = self.owner(databases, topology).await?;
         self.database
             .batch(vec![
                 self.database.prepare(
@@ -165,18 +165,18 @@ impl Directory {
         Ok(owner)
     }
 
-    async fn owner(&self, first: &D1Database, topology: &Topology) -> worker::Result<String> {
+    async fn owner(&self, databases: &[D1Sqlite], topology: &Topology) -> worker::Result<String> {
+        let first = databases[0].database();
         let scope = format!("table:{}", self.connection);
         let marker = first.prepare(
             "SELECT 1 AS present FROM sqlite_schema WHERE type = 'table' AND name = '_laravel_d1_owner'",
         ).first::<u32>(Some("present")).await?;
-        if marker.is_some() {
-            let claim = first
+        if marker.is_some()
+            && let Some(claim) = first
                 .prepare("SELECT owner FROM _laravel_d1_owner WHERE singleton = 1")
                 .first::<String>(Some("owner"))
                 .await?
-                .ok_or(ShardedD1Error::IdentityMismatch)?;
-
+        {
             // Earlier directories scoped tokens to the table or table and key.
             return self
                 .database
@@ -204,8 +204,41 @@ impl Directory {
             {
                 return Err(ShardedD1Error::IdentityMismatch.into());
             }
+        } else {
+            self.check_fresh_directory(databases).await?;
         }
         Ok(ShardedD1::directory_owner(&self.database, &scope).await?)
+    }
+
+    // Before the first claim there is no owner to compare. D1 exposes no
+    // physical database ID, and two bindings can wrap the same empty database.
+    // Use a unique table so concurrent initializers never remove each other's probe.
+    async fn check_fresh_directory(&self, databases: &[D1Sqlite]) -> worker::Result<()> {
+        let probe = format!("_laravel_d1_probe_{:x}", js_sys::Math::random().to_bits());
+        self.database
+            .prepare(format!("CREATE TABLE {probe} (id INTEGER)"))
+            .run()
+            .await?;
+        let check = async {
+            for database in databases {
+                let found = database
+                    .database()
+                    .prepare("SELECT 1 AS present FROM sqlite_schema WHERE name = ?1")
+                    .bind(&[probe.as_str().into()])?
+                    .first::<u32>(Some("present"))
+                    .await?;
+                if found.is_some() {
+                    return Err(ShardedD1Error::IdentityMismatch.into());
+                }
+            }
+            Ok(())
+        }
+        .await;
+        self.database
+            .prepare(format!("DROP TABLE {probe}"))
+            .run()
+            .await?;
+        check
     }
 
     pub(super) async fn load(
