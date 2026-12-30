@@ -205,40 +205,13 @@ impl Directory {
                 return Err(ShardedD1Error::IdentityMismatch.into());
             }
         } else {
-            self.check_fresh_directory(databases).await?;
+            ShardedD1::check_fresh_directory(
+                &self.database,
+                databases.iter().map(D1Sqlite::database),
+            )
+            .await?;
         }
         Ok(ShardedD1::directory_owner(&self.database, &scope).await?)
-    }
-
-    // Before the first claim there is no owner to compare. D1 exposes no
-    // physical database ID, and two bindings can wrap the same empty database.
-    // Use a unique table so concurrent initializers never remove each other's probe.
-    async fn check_fresh_directory(&self, databases: &[D1Sqlite]) -> worker::Result<()> {
-        let probe = format!("_laravel_d1_probe_{:x}", js_sys::Math::random().to_bits());
-        self.database
-            .prepare(format!("CREATE TABLE {probe} (id INTEGER)"))
-            .run()
-            .await?;
-        let check = async {
-            for database in databases {
-                let found = database
-                    .database()
-                    .prepare("SELECT 1 AS present FROM sqlite_schema WHERE name = ?1")
-                    .bind(&[probe.as_str().into()])?
-                    .first::<u32>(Some("present"))
-                    .await?;
-                if found.is_some() {
-                    return Err(ShardedD1Error::IdentityMismatch.into());
-                }
-            }
-            Ok(())
-        }
-        .await;
-        self.database
-            .prepare(format!("DROP TABLE {probe}"))
-            .run()
-            .await?;
-        check
     }
 
     pub(super) async fn load(

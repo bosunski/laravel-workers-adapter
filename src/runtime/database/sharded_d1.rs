@@ -432,10 +432,56 @@ impl ShardedD1 {
         Ok(())
     }
 
+    // Before the first claim there is no owner to compare. D1 exposes no
+    // physical database ID, and two bindings can wrap the same empty database.
+    // Use a unique table so concurrent initializers never remove each other's probe.
+    pub(super) async fn check_fresh_directory<'a>(
+        directory: &D1Database,
+        databases: impl IntoIterator<Item = &'a D1Database>,
+    ) -> Result<()> {
+        let probe = format!("_laravel_d1_probe_{:x}", js_sys::Math::random().to_bits());
+        directory
+            .prepare(format!("CREATE TABLE {probe} (id INTEGER)"))
+            .run()
+            .await?;
+        let check = async {
+            for database in databases {
+                let found = database
+                    .prepare("SELECT 1 AS present FROM sqlite_schema WHERE name = ?1")
+                    .bind(&[probe.as_str().into()])?
+                    .first::<u32>(Some("present"))
+                    .await?;
+                if found.is_some() {
+                    return Err(ShardedD1Error::IdentityMismatch);
+                }
+            }
+            Ok(())
+        }
+        .await;
+        directory
+            .prepare(format!("DROP TABLE {probe}"))
+            .run()
+            .await?;
+        check
+    }
+
     async fn directory(&self, env: &Env) -> Result<D1Database> {
         let directory = Self::bound_database(env, self.directory)?;
         if self.ready_directory.borrow().as_ref() != Some(directory.as_ref()) {
             Self::check_unowned(&directory).await?;
+            let initialized = directory
+                .prepare("SELECT 1 AS present FROM sqlite_schema WHERE type = 'table' AND name = '_laravel_d1_shards'")
+                .first::<u32>(Some("present"))
+                .await?;
+            if initialized.is_none() {
+                let databases = self
+                    .shards
+                    .iter()
+                    .map(|(name, _)| Self::bound_database(env, name))
+                    .collect::<Result<Vec<_>>>()?;
+                Self::check_fresh_directory(&directory, &databases).await?;
+            }
+
             directory
                 .batch(vec![
                     directory.prepare(

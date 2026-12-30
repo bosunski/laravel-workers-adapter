@@ -96,15 +96,8 @@ test('replacing the directory blocks reads and writes until the original is rest
     assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
 });
 
-function directoryOnThirdShard() {
-    const mistaken = structuredClone(expanded);
-    const third = mistaken.d1_databases.find(db => db.binding === 'DB_03');
-    mistaken.d1_databases.find(db => db.binding === 'DIRECTORY').database_id = third.database_id;
-    return mistaken;
-}
-
 test('fresh setup detects a directory alias before claiming any shard', async t => {
-    const app = await start(t, directoryOnThirdShard());
+    const app = await start(t, directoryOnShard(expanded, 'DB_03'));
     assert.equal((await app.insert('incident-45')).status, 500);
     const rejected = await app.env();
     for (const db of [rejected.DB_01, rejected.DB_02, rejected.DB_03]) {
@@ -121,7 +114,7 @@ test('a rejected directory leaves the third shard empty for a corrected expansio
     const app = await start(t);
     assert.equal((await app.insert('incident-40')).status, 200);
 
-    await app.update(directoryOnThirdShard());
+    await app.update(directoryOnShard(expanded, 'DB_03'));
     assert.equal((await app.insert('incident-45')).status, 500);
     const rejected = await app.env();
     assert.deepEqual(await rejected.DB_03.prepare("SELECT name FROM sqlite_schema WHERE name != '_cf_KV'").raw(), []);
@@ -685,10 +678,10 @@ test('concurrent cold partition opens return the assigned row after every restar
     }
 });
 
-function tenantDirectory(config) {
+function directoryOnShard(config, binding) {
     const rebound = structuredClone(config);
     rebound.d1_databases.find(db => db.binding === 'DIRECTORY').database_id =
-        rebound.d1_databases.find(db => db.binding === 'DB_01').database_id;
+        rebound.d1_databases.find(db => db.binding === binding).database_id;
     return rebound;
 }
 
@@ -700,9 +693,33 @@ async function tenantSnapshot(app, binding = 'DIRECTORY') {
     };
 }
 
+for (const [operation, request] of [
+    ['read', app => app.get('/api/shards/expanded/acme')],
+    ['registration', app => app.post('/test/register/DB_02')],
+]) {
+    test('a misdirected partition ' + operation + ' leaves the same shard available after correction', async t => {
+        const app = await assignedPartition(t);
+        await app.update(directoryOnShard(partitionsOnly(), 'DB_02'));
+
+        const rejected = await request(app);
+        assert.equal(rejected.status, 409);
+        assert.equal(await rejected.text(), 'The D1 shard identity does not match the directory.');
+        const mistaken = await app.env();
+        assert.deepEqual(await mistaken.DB_02.prepare("SELECT name FROM sqlite_schema WHERE name != '_cf_KV'").raw(), []);
+
+        await app.update(partitionsOnly());
+        assert.equal((await app.post('/test/register/DB_02')).status, 204);
+        assert.equal((await app.post('/test/create/beta')).status, 204);
+
+        const corrected = await app.env();
+        assert.deepEqual(await corrected.DB_02.prepare('SELECT partition_key FROM _laravel_d1_identity').raw(), [['beta']]);
+        assert.deepEqual(await (await app.get('/api/shards/expanded/acme')).json(), { key: 'shared-id', value: 'private' });
+    });
+}
+
 test('partition routing rejects an owned directory before any directory writes', async t => {
     const app = await assignedPartition(t);
-    await app.update(tenantDirectory(partitionsOnly()));
+    await app.update(directoryOnShard(partitionsOnly(), 'DB_01'));
     const before = await tenantSnapshot(app);
     assert.deepEqual(before.labels, [['shared-id', 'private']]);
 
@@ -713,7 +730,7 @@ test('partition routing rejects an owned directory before any directory writes',
 
 test('logical routing rejects an owned directory with unrelated fresh data bindings', async t => {
     const app = await assignedPartition(t);
-    const next = tenantDirectory(expanded);
+    const next = directoryOnShard(expanded, 'DB_01');
     next.vars.D1_TABLE_SHARDS.bindings = ['DB_02', 'DB_03'];
     await app.update(next);
     const before = await tenantSnapshot(app);
