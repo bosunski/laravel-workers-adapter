@@ -122,6 +122,12 @@ impl BindingMigrations {
     }
 }
 
+enum DirectoryAccess {
+    Register,
+    Allocate,
+    Read,
+}
+
 /// Routes each partition to a manually provisioned D1 database.
 /// Keep one router per isolate and a dedicated directory database.
 pub struct ShardedD1 {
@@ -153,7 +159,7 @@ impl ShardedD1 {
         let (name, migrations) = self.configured_shard(binding)?;
         Self::protect_default(env).await?;
         let database = Self::bound_database(env, name)?;
-        let directory = self.directory(env).await?;
+        let directory = self.directory(env, DirectoryAccess::Register).await?;
         let mut ready = initialization_guard(&migrations.0).await?;
 
         let owner = Self::directory_owner(&directory, "partitions").await?;
@@ -246,7 +252,7 @@ impl ShardedD1 {
     /// Retrying the same key returns the existing assignment.
     pub async fn create_partition(&self, env: &Env, partition: &str) -> Result<()> {
         Self::validate_partition(partition)?;
-        let directory = self.directory(env).await?;
+        let directory = self.directory(env, DirectoryAccess::Allocate).await?;
         if let Some(shard) = Self::placement(&directory, partition).await? {
             return self.confirm_partition(env, &shard, partition).await;
         }
@@ -357,7 +363,7 @@ impl ShardedD1 {
         partition: &str,
     ) -> Result<Application> {
         Self::validate_partition(partition)?;
-        let directory = self.directory(env).await?;
+        let directory = self.directory(env, DirectoryAccess::Read).await?;
         let shard = Self::placement(&directory, partition)
             .await?
             .ok_or(ShardedD1Error::UnknownPartition)?;
@@ -465,15 +471,32 @@ impl ShardedD1 {
         check
     }
 
-    async fn directory(&self, env: &Env) -> Result<D1Database> {
+    async fn directory(&self, env: &Env, access: DirectoryAccess) -> Result<D1Database> {
         let directory = Self::bound_database(env, self.directory)?;
-        if self.ready_directory.borrow().as_ref() != Some(directory.as_ref()) {
-            Self::check_unowned(&directory).await?;
-            let initialized = directory
-                .prepare("SELECT 1 AS present FROM sqlite_schema WHERE type = 'table' AND name = '_laravel_d1_shards'")
-                .first::<u32>(Some("present"))
-                .await?;
-            if initialized.is_none() {
+        if self.ready_directory.borrow().as_ref() == Some(directory.as_ref()) {
+            return Ok(directory);
+        }
+
+        Self::check_unowned(&directory).await?;
+        let tables = directory
+            .prepare("SELECT count(*) AS total FROM sqlite_schema WHERE type = 'table'
+                      AND name IN ('_laravel_d1_shards', '_laravel_d1_placements', '_laravel_d1_registrations')")
+            .first::<u32>(Some("total"))
+            .await?
+            .ok_or(ShardedD1Error::IdentityMismatch)?;
+
+        // A read may come from an older router that cannot see a future shard.
+        // Only registration can initialize a directory or add missing tables.
+        if tables < 3 {
+            match access {
+                DirectoryAccess::Read if tables == 0 => {
+                    return Err(ShardedD1Error::UnknownPartition);
+                }
+                DirectoryAccess::Allocate if tables == 0 => return Err(ShardedD1Error::NoCapacity),
+                DirectoryAccess::Read | DirectoryAccess::Allocate => return Ok(directory),
+                DirectoryAccess::Register => {}
+            }
+            if tables == 0 {
                 let databases = self
                     .shards
                     .iter()
@@ -505,9 +528,9 @@ impl ShardedD1 {
                     ),
                 ])
                 .await?;
-            self.ready_directory
-                .replace(Some(directory.as_ref().clone()));
         }
+        self.ready_directory
+            .replace(Some(directory.as_ref().clone()));
         Ok(directory)
     }
 

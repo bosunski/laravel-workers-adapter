@@ -693,17 +693,19 @@ async function tenantSnapshot(app, binding = 'DIRECTORY') {
     };
 }
 
-for (const [operation, request] of [
-    ['read', app => app.get('/api/shards/expanded/acme')],
-    ['registration', app => app.post('/test/register/DB_02')],
+for (const [operation, request, status, message] of [
+    ['read', app => app.get('/api/shards/expanded/acme'), 404, 'The D1 partition does not exist.'],
+    ['read before expansion', app => app.get('/api/shards/initial/acme'), 404, 'The D1 partition does not exist.'],
+    ['allocation', app => app.post('/test/create/beta'), 409, 'No registered D1 shard is available.'],
+    ['registration', app => app.post('/test/register/DB_02'), 409, 'The D1 shard identity does not match the directory.'],
 ]) {
     test('a misdirected partition ' + operation + ' leaves the same shard available after correction', async t => {
         const app = await assignedPartition(t);
         await app.update(directoryOnShard(partitionsOnly(), 'DB_02'));
 
         const rejected = await request(app);
-        assert.equal(rejected.status, 409);
-        assert.equal(await rejected.text(), 'The D1 shard identity does not match the directory.');
+        assert.equal(rejected.status, status);
+        assert.equal(await rejected.text(), message);
         const mistaken = await app.env();
         assert.deepEqual(await mistaken.DB_02.prepare("SELECT name FROM sqlite_schema WHERE name != '_cf_KV'").raw(), []);
 
