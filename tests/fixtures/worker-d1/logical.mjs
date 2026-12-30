@@ -234,6 +234,36 @@ test('ordering fails on explicit collations instead of silently changing text or
     assert.equal((await app.get('/api/reports/ordered')).status, 500);
 });
 
+test('model and table counts match one database including filtered and empty sets', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    const { DIRECTORY } = await sharded.env();
+    await DIRECTORY.prepare('DELETE FROM _laravel_d1_record_placements').run();
+
+    for (const app of [ordinary, sharded]) {
+        const counts = await reportResponse(app, 'counts');
+
+        assert.deepEqual(counts, [6, 4, 0, 3]);
+    }
+});
+
+test('counts reject duplicate keys', async t => {
+    const { sharded } = await reportApps(t);
+    const { DB_03 } = await sharded.env();
+    await DB_03.prepare("INSERT INTO incidents (id) VALUES ('incident-40')").run();
+
+    assert.equal((await sharded.get('/api/reports/counts')).status, 500);
+
+    await DB_03.prepare("DELETE FROM incidents WHERE id = 'incident-40'").run();
+    assert.deepEqual(await reportResponse(sharded, 'counts'), [6, 4, 0, 3]);
+});
+
+test('counts reject incomplete deployments', async t => {
+    const { sharded } = await reportApps(t);
+    await sharded.update(initial);
+
+    assert.equal((await sharded.get('/api/reports/counts')).status, 500);
+});
+
 for (const [problem, sql] of [
     ['duplicate ID', "INSERT INTO incidents VALUES ('incident-40')"],
     ['inconsistent schema on an empty shard', 'ALTER TABLE incidents ADD COLUMN extra TEXT'],

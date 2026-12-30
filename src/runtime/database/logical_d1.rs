@@ -300,7 +300,7 @@ impl LogicalTable {
                 return self.scan(&scan).await;
             }
             return Err(binding_error(
-                "Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups and filtered or ordered reads",
+                "Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups, filtered or ordered reads and counts",
             ));
         };
         let key = operation.key();
@@ -416,7 +416,7 @@ impl LogicalTable {
             }
         }
 
-        scan.sort(&mut result, key, &schema)?;
+        scan.finish(&mut result, key, &schema)?;
 
         // Do not return an obsolete prefix if another deployment expanded during the read.
         self.verify_layout().await?;

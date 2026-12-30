@@ -196,6 +196,26 @@ async fn priorities() -> laravel::Result<Json<Vec<Report>>> {
     Ok(Json(reports))
 }
 
+async fn report_counts() -> laravel::Result<Json<[u64; 4]>> {
+    let total = Report::query().count().await?;
+    let filtered = Report::query()
+        .filter(Report::priority.ge(2))
+        .filter(Report::title.is_null() | Report::title.starts_with("50%"))
+        .order_by(Report::priority.desc())
+        .count()
+        .await?;
+    let empty = Report::query()
+        .filter(Report::priority.lt(0))
+        .count()
+        .await?;
+    let table = connection("incident_store")?
+        .table("incidents")
+        .filter(col("priority").ge(10))
+        .count()
+        .await?;
+    Ok(Json([total, filtered, empty, table]))
+}
+
 async fn duplicate_columns() -> laravel::Result<String> {
     let result = connection("incident_store")?
         .query("insert into `incidents` (`ID`, `id`) values (?, ?)")
@@ -224,6 +244,7 @@ fn configure() -> ApplicationBuilder {
                 router.post("/reports/search", search_reports);
                 router.get("/reports/ordered", ordered_reports);
                 router.get("/reports/priorities", priorities);
+                router.get("/reports/counts", report_counts);
                 router.get("/incidents/{id}", show_incident);
                 router.post("/incidents/{id}", store_incident);
                 for path in [

@@ -8,6 +8,7 @@ use super::{
 pub(super) struct Scan {
     pub(super) statement: SqliteStatement,
     order: Vec<Order>,
+    count: bool,
 }
 
 struct Order {
@@ -16,12 +17,20 @@ struct Order {
 }
 
 impl Scan {
-    pub(super) fn sort(
+    pub(super) fn finish(
         &self,
         result: &mut SqliteResponse,
         key: usize,
         schema: &str,
     ) -> Result<(), DatabaseError> {
+        if self.count {
+            // Count validated keys, so a duplicate on another shard cannot
+            // silently inflate the scalar returned to the builder.
+            let count = i64::try_from(result.rows.len()).map_err(binding_error)?;
+            result.columns = vec!["aggregate".into()];
+            result.rows = vec![vec![SqliteCell::Integer(count)]];
+            return Ok(());
+        }
         if self.order.is_empty() {
             return Ok(());
         }
@@ -124,7 +133,8 @@ pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Opt
     let source = format!(" from `{}`", topology.table);
     let (fields, tail) = statement.sql.strip_prefix("select ")?.split_once(&source)?;
     let prefix = format!("`{}`.", topology.table);
-    if fields != "*" && fields != format!("{prefix}*") {
+    let count = fields == "count(*) as `aggregate`";
+    if !count && fields != "*" && fields != format!("{prefix}*") {
         let mut columns = BTreeSet::new();
         let mut has_key = false;
         for field in fields.split(", ") {
@@ -140,10 +150,15 @@ pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Opt
     }
 
     let (tail, order) = match tail.split_once(" order by ") {
-        Some((tail, terms)) => (tail, order_by(terms, &prefix)?),
+        Some((tail, terms)) if !count => (tail, order_by(terms, &prefix)?),
+        Some(_) => return None,
         None => (tail, Vec::new()),
     };
-    let mut sql = format!("select {fields}{source}");
+    let mut sql = if count {
+        format!("select {prefix}`{}`{source}", topology.key)
+    } else {
+        format!("select {fields}{source}")
+    };
     if !tail.is_empty() {
         let predicate = tail.strip_prefix(" where ")?;
         sql.push_str(" where ");
@@ -162,6 +177,7 @@ pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Opt
             bindings: statement.bindings,
         },
         order,
+        count,
     })
 }
 
