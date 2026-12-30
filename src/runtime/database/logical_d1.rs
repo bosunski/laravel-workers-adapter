@@ -146,9 +146,8 @@ async fn prepare_shards(
         );
     }
 
-    directory.bootstrap().await.map_err(binding_error)?;
     let owner = directory
-        .owner(databases[0].database())
+        .bootstrap(databases[0].database(), topology)
         .await
         .map_err(binding_error)?;
     let manager = DatabaseManager::new(&app.config().database, &app.config().app.base_path);

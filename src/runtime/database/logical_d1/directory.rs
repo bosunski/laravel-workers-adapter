@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use worker::{D1Database, Error, send::SendWrapper};
 
+use super::super::ShardedD1Error;
 use super::{ShardMarker, ShardedD1, Topology};
 
 #[derive(Deserialize, Serialize)]
@@ -132,8 +133,15 @@ impl Directory {
         }
     }
 
-    pub(super) async fn bootstrap(&self) -> worker::Result<()> {
+    pub(super) async fn bootstrap(
+        &self,
+        first: &D1Database,
+        topology: &Topology,
+    ) -> worker::Result<String> {
         ShardedD1::check_unowned(&self.database).await?;
+        // A mistaken directory may be the next empty shard. Verify the existing
+        // claim before creating any metadata that would prevent a corrected retry.
+        let owner = self.owner(first, topology).await?;
         self.database
             .batch(vec![
                 self.database.prepare(
@@ -154,40 +162,50 @@ impl Directory {
                 ),
             ])
             .await?;
-        Ok(())
+        Ok(owner)
     }
 
-    pub(super) async fn owner(&self, first: &D1Database) -> worker::Result<String> {
-        // The directory and connection own the shards. Only publication fixes
-        // the table and key, which load() checks on subsequent deployments.
+    async fn owner(&self, first: &D1Database, topology: &Topology) -> worker::Result<String> {
         let scope = format!("table:{}", self.connection);
-        let owner = ShardedD1::directory_owner(&self.database, &scope).await?;
-
-        // Earlier drafts scoped tokens to the table or to the table and key.
-        // Reuse a token only if the directory and first shard agree.
-        let legacy = self
-            .database
-            .prepare("SELECT owner FROM _laravel_d1_owners WHERE scope GLOB ?1 || ':*'")
-            .bind(&[scope.as_str().into()])?
-            .raw::<String>()
-            .await?;
-        if legacy.is_empty() {
-            return Ok(owner);
-        }
-
         let marker = first.prepare(
             "SELECT 1 AS present FROM sqlite_schema WHERE type = 'table' AND name = '_laravel_d1_owner'",
         ).first::<u32>(Some("present")).await?;
-        if marker.is_some()
-            && let Some(claim) = first
+        if marker.is_some() {
+            let claim = first
                 .prepare("SELECT owner FROM _laravel_d1_owner WHERE singleton = 1")
                 .first::<String>(Some("owner"))
                 .await?
-            && legacy.iter().flatten().any(|token| token == &claim)
-        {
-            return Ok(claim);
+                .ok_or(ShardedD1Error::IdentityMismatch)?;
+
+            // Earlier directories scoped tokens to the table or table and key.
+            return self
+                .database
+                .prepare(
+                    "SELECT owner FROM _laravel_d1_owners
+                 WHERE owner = ?1 AND (scope = ?2 OR scope GLOB ?2 || ':*')",
+                )
+                .bind(&[claim.into(), scope.into()])?
+                .first(Some("owner"))
+                .await?
+                .ok_or_else(|| ShardedD1Error::IdentityMismatch.into());
         }
-        Ok(owner)
+
+        // Fixed layouts predate owner tokens. Only their published directory
+        // can establish ownership of an already identified first shard.
+        if let Some(shard) = ShardedD1::marker(first).await? {
+            let (_, layout) = self
+                .load(topology)
+                .await?
+                .ok_or(ShardedD1Error::IdentityMismatch)?;
+            if layout
+                .shards
+                .first()
+                .is_none_or(|entry| entry.identity != shard.identity)
+            {
+                return Err(ShardedD1Error::IdentityMismatch.into());
+            }
+        }
+        Ok(ShardedD1::directory_owner(&self.database, &scope).await?)
     }
 
     pub(super) async fn load(

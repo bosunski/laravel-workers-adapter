@@ -637,7 +637,7 @@ impl ShardedD1 {
             .ok_or(ShardedD1Error::IdentityMismatch)
     }
 
-    async fn marker(database: &D1Database) -> Result<Option<ShardMarker>> {
+    pub(super) async fn marker(database: &D1Database) -> Result<Option<ShardMarker>> {
         let table = database
             .prepare("SELECT 1 AS present FROM sqlite_schema WHERE name = '_laravel_d1_identity' AND type = 'table'")
             .first::<u32>(Some("present"))
