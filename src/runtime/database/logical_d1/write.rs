@@ -1,0 +1,119 @@
+use std::collections::BTreeSet;
+
+use super::{
+    DatabaseError, LogicalTable, Shard, SqliteBinding, SqliteCell, SqliteResponse, SqliteStatement,
+    binding_error, column_name, stable_hash, validated_schema, verified_owner,
+};
+
+impl LogicalTable {
+    // A write must target one explicit text ID. Do not expand an arbitrary
+    // filter into multiple independently committed statements.
+    pub(super) async fn write(
+        &self,
+        mut statement: SqliteStatement,
+    ) -> Result<SqliteResponse, DatabaseError> {
+        let (key, values) = statement
+            .bindings
+            .split_last()
+            .ok_or_else(|| binding_error("Sharded D1 writes require a primary key"))?;
+        let SqliteCell::Text(key) = key else {
+            return Err(binding_error(
+                "Sharded D1 writes require a text primary key",
+            ));
+        };
+        let (change, predicate) = statement
+            .sql
+            .split_once(" where ")
+            .ok_or_else(|| binding_error("Sharded D1 writes require a primary-key predicate"))?;
+        let table = &self.topology.table;
+        let column = &self.topology.key;
+        let field = predicate
+            .strip_prefix(&format!("`{table}`."))
+            .unwrap_or(predicate);
+        if field != format!("`{column}` = ?") {
+            return Err(binding_error(
+                "Sharded D1 writes require one exact primary-key predicate",
+            ));
+        }
+
+        let assignments = change
+            .strip_prefix(&format!("update `{table}` set "))
+            .ok_or_else(|| binding_error("Unsupported sharded D1 update"))?;
+        validate_assignments(assignments, values.len(), column)?;
+        // Override any schema-level REPLACE policy so a unique conflict
+        // cannot delete another row as a side effect of this update.
+        statement.sql = format!(
+            "update or abort `{table}` set {assignments} where `{column}` COLLATE BINARY = ?"
+        );
+
+        let target = self.write_target(key).await?;
+        target.query.execute(statement).await
+    }
+
+    async fn write_target(&self, key: &str) -> Result<&Shard, DatabaseError> {
+        let schema = self.validate_shards().await?;
+        let target = match self.directory.lookup(key).await.map_err(binding_error)? {
+            Some(binding) => self.binding(&binding)?,
+            None => self.locate_unmapped(key, stable_hash(key)).await?,
+        };
+        for shard in &self.shards {
+            if shard.identity != target.identity && self.contains(shard, key).await? {
+                return Err(binding_error("D1 key exists outside its write destination"));
+            }
+        }
+
+        // Finish all fallible cross-database checks before the single write.
+        self.verify_layout().await?;
+        let database = target.query.database();
+        verified_owner(database, &target.identity).await?;
+        if validated_schema(database, &self.topology)
+            .await
+            .map_err(binding_error)?
+            != schema
+        {
+            return Err(binding_error("D1 table changed during write preparation"));
+        }
+        // A child table can cascade back into the logical table and move
+        // a primary key even when no assignment names it. Stop at the first
+        // mutating edge, including self-references and indirect cycles.
+        let cascade = database
+            .prepare(
+                "SELECT 1 AS unsafe_action FROM sqlite_schema AS child
+                 JOIN pragma_foreign_key_list(child.name) AS fk
+                 WHERE child.type = 'table' AND fk.[table] = ?1 COLLATE NOCASE
+                   AND fk.on_update NOT IN ('NO ACTION', 'RESTRICT') LIMIT 1",
+            )
+            .bind(&[self.topology.table.as_str().into()])
+            .map_err(binding_error)?
+            .first::<u32>(Some("unsafe_action"))
+            .await
+            .map_err(binding_error)?;
+        if cascade.is_some() {
+            return Err(binding_error(
+                "Sharded D1 updates cannot cascade to other rows",
+            ));
+        }
+        Ok(target)
+    }
+}
+
+fn validate_assignments(assignments: &str, count: usize, key: &str) -> Result<(), DatabaseError> {
+    let mut names = BTreeSet::new();
+    for assignment in assignments.split(", ") {
+        let name = assignment
+            .strip_suffix(" = ?")
+            .and_then(column_name)
+            .ok_or_else(|| binding_error("Sharded D1 updates require bound column values"))?;
+        if name.eq_ignore_ascii_case(key) || !names.insert(name.to_ascii_lowercase()) {
+            return Err(binding_error(
+                "Sharded D1 updates cannot change the key or repeat a column",
+            ));
+        }
+    }
+    if names.len() != count {
+        return Err(binding_error(
+            "D1 update bindings do not match the assignments",
+        ));
+    }
+    Ok(())
+}

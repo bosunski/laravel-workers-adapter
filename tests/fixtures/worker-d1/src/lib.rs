@@ -258,6 +258,48 @@ async fn report_window() -> laravel::Result<Json<(u64, Vec<Report>)>> {
     Ok(Json((query.count().await?, query.get().await?)))
 }
 
+async fn update_report(Path(id): Path<String>) -> laravel::Result<Json<Report>> {
+    let mut report = Report::find_or_fail(id).await?;
+    report.update().priority(7).title("resolved").await?;
+    Ok(Json(report))
+}
+
+async fn update_selected(Path(id): Path<String>) -> laravel::Result<Json<u64>> {
+    let changed = Report::query()
+        .filter(Report::id.eq(id))
+        .update()
+        .priority(8)
+        .await?;
+    Ok(Json(changed))
+}
+
+async fn update_table(Path(id): Path<String>) -> laravel::Result<Json<u64>> {
+    let changed = connection("incident_store")?
+        .table("incidents")
+        .filter(col("id").eq(id))
+        .update(values! { title: "reviewed" })
+        .await?;
+    Ok(Json(changed))
+}
+
+async fn move_key() -> laravel::Result<Json<u64>> {
+    let changed = connection("incident_store")?
+        .table("incidents")
+        .filter(col("id").eq("incident-40"))
+        .update(values! { "ID": "other" })
+        .await?;
+    Ok(Json(changed))
+}
+
+async fn broad_update() -> laravel::Result<Json<u64>> {
+    let changed = Report::query()
+        .filter(Report::priority.ge(1))
+        .update()
+        .priority(20)
+        .await?;
+    Ok(Json(changed))
+}
+
 async fn duplicate_columns() -> laravel::Result<String> {
     let result = connection("incident_store")?
         .query("insert into `incidents` (`ID`, `id`) values (?, ?)")
@@ -292,6 +334,11 @@ fn configure() -> ApplicationBuilder {
                 router.get("/reports/default-page", default_page);
                 router.get("/reports/cursor", cursor_page);
                 router.get("/reports/window", report_window);
+                router.post("/reports/update/{id}", update_report);
+                router.post("/reports/update-selected/{id}", update_selected);
+                router.post("/reports/update-table/{id}", update_table);
+                router.post("/reports/move-key", move_key);
+                router.post("/reports/broad-update", broad_update);
                 router.get("/incidents/{id}", show_incident);
                 router.post("/incidents/{id}", store_incident);
                 for path in [

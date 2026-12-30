@@ -331,6 +331,141 @@ test('limit and offset apply once across all shards for both count and get', asy
     }
 });
 
+async function reportWrite(app, path) {
+    const response = await app.post('/api/reports/' + path);
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+}
+
+test('ordinary model updates return the changed model and persist on its original shard', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    const { DIRECTORY, DB_01, DB_03 } = await sharded.env();
+    await DIRECTORY.prepare("DELETE FROM _laravel_d1_record_placements WHERE record_key = 'incident-40'").run();
+
+    for (const app of [ordinary, sharded]) {
+        const updated = await reportWrite(app, 'update/incident-40');
+
+        assert.deepEqual(updated, { id: 'incident-40', title: 'resolved', priority: 7 });
+        assert.deepEqual(await reportResponse(app, 'priorities'), [
+            reports[4], reports[1], reports[3], updated, reports[2], reports[5],
+        ]);
+    }
+    assert.deepEqual(await ids(DB_01), [['incident-40']]);
+    assert.deepEqual(await ids(DB_03), [['incident-45'], ['incident-46']]);
+});
+
+test('model and table builders return exact affected counts for keyed updates', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    for (const app of [ordinary, sharded]) {
+        assert.equal(await reportWrite(app, 'update-selected/incident-45'), 1);
+        assert.equal(await reportWrite(app, 'update-table/incident-45'), 1);
+        assert.equal(await reportWrite(app, 'update-table/absent'), 0);
+
+        const rows = await allIncidents(app, '/api/reports/priorities');
+        assert.deepEqual(rows[2], { id: 'incident-45', title: 'reviewed', priority: 8 });
+    }
+});
+
+for (const path of ['move-key', 'broad-update']) {
+    test('rejects ' + path + ' before changing any rows', async t => {
+        const { sharded } = await reportApps(t);
+
+        const response = await sharded.post('/api/reports/' + path);
+
+        assert.equal(response.status, 500);
+        assert.deepEqual(await allIncidents(sharded, '/api/reports/priorities'), reports);
+    });
+}
+
+test('a duplicate on a later shard prevents even a mapped update', async t => {
+    const { sharded } = await reportApps(t);
+    const { DB_01, DB_03 } = await sharded.env();
+    await DB_03.prepare("INSERT INTO incidents (id) VALUES ('incident-40')").run();
+
+    const response = await sharded.post('/api/reports/update-selected/incident-40');
+
+    assert.equal(response.status, 500);
+    assert.deepEqual(await DB_01.prepare("SELECT priority FROM incidents WHERE id = 'incident-40'").raw(), [[2]]);
+    assert.deepEqual(await DB_03.prepare("SELECT priority FROM incidents WHERE id = 'incident-40'").raw(), [[0]]);
+});
+
+test('a self-referencing update cannot cascade into a second primary key', async t => {
+    const app = await start(t);
+    assert.deepEqual(await allIncidents(app), []);
+    const { DB_01, DB_02 } = await app.env();
+    for (const db of [DB_01, DB_02]) {
+        await db.batch([
+            db.prepare('DROP TABLE incidents'),
+            db.prepare('CREATE TABLE incidents (id TEXT PRIMARY KEY REFERENCES incidents(title) ON UPDATE CASCADE, title TEXT UNIQUE)'),
+        ]);
+    }
+    await DB_01.prepare("INSERT INTO incidents VALUES ('incident-40', 'incident-42'), ('incident-42', 'incident-40')").run();
+
+    const response = await app.post('/api/reports/update-table/incident-40');
+
+    assert.equal(response.status, 500);
+    assert.deepEqual(await DB_01.prepare('SELECT * FROM incidents ORDER BY id').raw(), [
+        ['incident-40', 'incident-42'],
+        ['incident-42', 'incident-40'],
+    ]);
+});
+
+test('updates reject an inbound action on another table before it can cascade back', async t => {
+    const app = await start(t);
+    assert.deepEqual(await allIncidents(app), []);
+    const { DB_01, DB_02 } = await app.env();
+    for (const db of [DB_01, DB_02]) {
+        await db.batch([
+            db.prepare('DROP TABLE incidents'),
+            db.prepare('CREATE TABLE incidents (id TEXT PRIMARY KEY REFERENCES links(name) ON UPDATE CASCADE, title TEXT UNIQUE)'),
+            db.prepare('CREATE TABLE links (name TEXT PRIMARY KEY REFERENCES incidents(title) ON UPDATE CASCADE)'),
+        ]);
+    }
+    await DB_01.batch([
+        DB_01.prepare('PRAGMA defer_foreign_keys = ON'),
+        DB_01.prepare("INSERT INTO incidents VALUES ('incident-40', 'incident-42'), ('incident-42', 'incident-40')"),
+        DB_01.prepare("INSERT INTO links VALUES ('incident-40'), ('incident-42')"),
+    ]);
+
+    const response = await app.post('/api/reports/update-table/incident-40');
+
+    assert.equal(response.status, 500);
+    assert.deepEqual(await ids(DB_01), [['incident-40'], ['incident-42']]);
+    assert.deepEqual(await DB_01.prepare('SELECT name FROM links ORDER BY name').raw(), [['incident-40'], ['incident-42']]);
+});
+
+test('a keyed update cannot replace another row on a unique conflict', async t => {
+    const app = await start(t);
+    assert.deepEqual(await allIncidents(app), []);
+    const { DB_01, DB_02 } = await app.env();
+    for (const db of [DB_01, DB_02]) {
+        await db.batch([
+            db.prepare('DROP TABLE incidents'),
+            db.prepare('CREATE TABLE incidents (id TEXT PRIMARY KEY, title TEXT UNIQUE ON CONFLICT REPLACE)'),
+        ]);
+    }
+    await DB_01.prepare("INSERT INTO incidents VALUES ('incident-40', 'first'), ('incident-42', 'reviewed')").run();
+
+    const response = await app.post('/api/reports/update-table/incident-40');
+
+    assert.equal(response.status, 500);
+    assert.deepEqual(await DB_01.prepare('SELECT * FROM incidents ORDER BY id').raw(), [
+        ['incident-40', 'first'],
+        ['incident-42', 'reviewed'],
+    ]);
+});
+
+test('a partial deployment refuses a keyed update even for a visible record', async t => {
+    const { sharded } = await reportApps(t);
+    await sharded.update(initial);
+
+    const response = await sharded.post('/api/reports/update-selected/incident-40');
+
+    assert.equal(response.status, 500);
+    const { DB_01 } = await sharded.env();
+    assert.deepEqual(await DB_01.prepare('SELECT priority FROM incidents').raw(), [[2]]);
+});
+
 for (const [problem, sql] of [
     ['duplicate ID', "INSERT INTO incidents VALUES ('incident-40')"],
     ['inconsistent schema on an empty shard', 'ALTER TABLE incidents ADD COLUMN extra TEXT'],

@@ -1,5 +1,6 @@
 mod directory;
 mod read;
+mod write;
 
 use std::{collections::BTreeSet, rc::Rc};
 
@@ -295,12 +296,16 @@ impl LogicalTable {
         mut statement: SqliteStatement,
         returns_rows: bool,
     ) -> Result<SqliteResponse, DatabaseError> {
+        if !returns_rows && statement.sql.starts_with("update ") {
+            return self.write(statement).await;
+        }
+
         let Some(operation) = self.operation(&statement) else {
             if returns_rows && let Some(scan) = read::model_scan(&self.topology, statement) {
                 return self.scan(&scan).await;
             }
             return Err(binding_error(
-                "Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups, filtered or ordered reads and counts",
+                "Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups and updates, filtered or ordered reads and counts",
             ));
         };
         let key = operation.key();
@@ -360,13 +365,13 @@ impl LogicalTable {
             || recorded.is_none_or(|history| history.shards != live.shards)
         {
             return Err(binding_error(
-                "A model scan requires the complete published D1 layout",
+                "This query requires the complete published D1 layout",
             ));
         }
         Ok(())
     }
 
-    async fn scan(&self, scan: &read::Scan) -> Result<SqliteResponse, DatabaseError> {
+    async fn validate_shards(&self) -> Result<String, DatabaseError> {
         let (first, rest) = self
             .shards
             .split_first()
@@ -381,7 +386,6 @@ impl LogicalTable {
         let schema = validated_schema(first.query.database(), &self.topology)
             .await
             .map_err(binding_error)?;
-        let mut result = first.read_models(&scan.statement).await?;
         for shard in rest {
             let database = shard.query.database();
             if verified_owner(database, &shard.identity).await? != owner {
@@ -393,7 +397,14 @@ impl LogicalTable {
             if definition != schema {
                 return Err(binding_error("D1 shard table definitions differ"));
             }
+        }
+        Ok(schema)
+    }
 
+    async fn scan(&self, scan: &read::Scan) -> Result<SqliteResponse, DatabaseError> {
+        let schema = self.validate_shards().await?;
+        let mut result = self.shards[0].read_models(&scan.statement).await?;
+        for shard in &self.shards[1..] {
             let response = shard.read_models(&scan.statement).await?;
             if result.columns != response.columns {
                 return Err(binding_error("D1 shard result columns differ"));
