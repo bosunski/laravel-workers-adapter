@@ -22,6 +22,62 @@ impl Layout {
         Ok(serde_wasm_bindgen::from_value(value)?)
     }
 
+    // A directory-only restore must not replace an appended database under
+    // the same binding. Compare the shared prefix before publishing any change.
+    pub(super) async fn check_history(&self, first: &D1Database) -> worker::Result<()> {
+        first
+            .prepare(
+                "CREATE TABLE IF NOT EXISTS _laravel_d1_layout (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                shard_count INTEGER NOT NULL,
+                layout TEXT NOT NULL
+            )",
+            )
+            .run()
+            .await?;
+        let stored = first
+            .prepare("SELECT layout FROM _laravel_d1_layout WHERE singleton = 1")
+            .first::<String>(Some("layout"))
+            .await?;
+        let Some(stored) = stored else {
+            return Ok(());
+        };
+
+        let previous = Self::decode(&stored)?;
+        if previous.initial_shards != self.initial_shards
+            || previous
+                .shards
+                .iter()
+                .zip(&self.shards)
+                .any(|(old, new)| old.binding != new.binding || old.identity != new.identity)
+        {
+            return Err(Error::RustError(
+                "The directory conflicts with the recorded D1 shard layout".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn record(&self, first: &D1Database) -> worker::Result<()> {
+        first
+            .prepare(
+                "INSERT INTO _laravel_d1_layout (singleton, shard_count, layout) VALUES (1, ?1, ?2)
+                 ON CONFLICT(singleton) DO UPDATE SET
+                     shard_count = excluded.shard_count, layout = excluded.layout
+                 WHERE excluded.shard_count > shard_count",
+            )
+            .bind(&[(self.shards.len() as u32).into(), self.encode()?.into()])?
+            .run()
+            .await?;
+        Ok(())
+    }
+
+    fn encode(&self) -> worker::Result<js_sys::JsString> {
+        Ok(js_sys::JSON::stringify(&serde_wasm_bindgen::to_value(
+            self,
+        )?)?)
+    }
+
     pub(super) fn check(&self, bindings: &[String]) -> worker::Result<()> {
         if self.initial_shards < 2
             || self.initial_shards > self.shards.len()
@@ -150,7 +206,7 @@ impl Directory {
         previous: Option<&str>,
         layout: &Layout,
     ) -> worker::Result<bool> {
-        let payload = js_sys::JSON::stringify(&serde_wasm_bindgen::to_value(layout)?)?;
+        let payload = layout.encode()?;
         let result = if let Some(previous) = previous {
             self.database
                 .prepare(

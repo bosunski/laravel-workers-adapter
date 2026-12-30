@@ -78,6 +78,9 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
             let layout = match cached.as_ref() {
                 Some(layout) => layout,
                 None => {
+                    ShardedD1::protect_default(&env)
+                        .await
+                        .map_err(binding_error)?;
                     cached.insert(prepare_shards(&app, &directory, &topology, &databases).await?)
                 }
             };
@@ -111,13 +114,19 @@ async fn prepare_shards(
     topology: &Topology,
     databases: &[D1Sqlite],
 ) -> laravel::Result<Layout> {
+    let ledger = app.resolve::<Migrations>().await?;
+    let catalog = ledger.for_connection(&topology.connection, false);
+    if !catalog.has_connection_targets() {
+        return Err(
+            binding_error("No migrations target the configured D1 shard connection").into(),
+        );
+    }
+
     directory.bootstrap().await.map_err(binding_error)?;
     let owner = directory
         .owner(databases[0].database())
         .await
         .map_err(binding_error)?;
-    let ledger = app.resolve::<Migrations>().await?;
-    let catalog = ledger.for_connection(&topology.connection, false);
     let manager = DatabaseManager::new(&app.config().database, &app.config().app.base_path);
 
     loop {
@@ -148,6 +157,10 @@ async fn prepare_shards(
             }
         }
 
+        layout
+            .check_history(databases[0].database())
+            .await
+            .map_err(binding_error)?;
         for (database, identity) in databases.iter().zip(&layout.shards) {
             manager.add_sqlite_binding(
                 &topology.connection,
@@ -160,7 +173,7 @@ async fn prepare_shards(
             }
             .migrate(|_| {})
             .await?;
-            validate_key(database.database(), topology)
+            validate_key(database.database(), &topology.table, &topology.key)
                 .await
                 .map_err(binding_error)?;
         }
@@ -172,13 +185,17 @@ async fn prepare_shards(
                 .await
                 .map_err(binding_error)?
         {
+            layout
+                .record(databases[0].database())
+                .await
+                .map_err(binding_error)?;
             return Ok(layout);
         }
     }
 }
 
 // Routing hashes the exact text bytes. SQLite must enforce the same equality.
-async fn validate_key(database: &D1Database, topology: &Topology) -> worker::Result<()> {
+async fn validate_key(database: &D1Database, table: &str, key: &str) -> worker::Result<()> {
     let valid = database
         .prepare(
             "SELECT 1 AS valid FROM pragma_table_info(?1) AS column_info
@@ -186,14 +203,17 @@ async fn validate_key(database: &D1Database, topology: &Topology) -> worker::Res
              JOIN pragma_index_xinfo(idx.name) AS part ON part.cid = column_info.cid
              WHERE column_info.pk = 1 AND column_info.name = ?2
                AND upper(column_info.type) IN ('TEXT', 'VARCHAR') AND part.coll = 'BINARY'
-               AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk > 1)",
+               AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk > 1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE
+               )",
         )
-        .bind(&[topology.table.as_str().into(), topology.key.as_str().into()])?
+        .bind(&[table.into(), key.into()])?
         .first::<u32>(Some("valid"))
         .await?;
     if valid.is_none() {
         return Err(Error::RustError(
-            "Sharded D1 requires a single text primary key with BINARY collation".into(),
+            "Sharded D1 requires a trigger-free table with a single text primary key using BINARY collation".into(),
         ));
     }
     Ok(())
@@ -233,29 +253,30 @@ impl LogicalTable {
         })?;
         let key = operation.key();
         let hash = stable_hash(key);
-        let original = &self.shards[hash % self.initial_shards];
         let shard = match self.directory.lookup(key).await.map_err(binding_error)? {
             Some(binding) => self.binding(&binding)?,
-            None if matches!(operation, Operation::Insert(_)) => {
-                let target = &self.shards[hash % self.shards.len()];
-                let target = if target.identity.binding != original.identity.binding
-                    && self.contains(original, key).await?
-                {
-                    original
-                } else {
-                    target
-                };
-                verify(target.query.database(), &target.identity).await?;
-                let binding = self
-                    .directory
-                    .reserve(key, &target.identity.binding)
-                    .await
-                    .map_err(binding_error)?;
-                self.binding(&binding)?
+            None => {
+                let target = self.locate_unmapped(key, hash).await?;
+                match operation {
+                    Operation::Find(_) => target,
+                    Operation::Insert(_) => {
+                        let binding = self
+                            .directory
+                            .reserve(key, &target.identity.binding)
+                            .await
+                            .map_err(binding_error)?;
+                        self.binding(&binding)?
+                    }
+                }
             }
-            None => original,
         };
         verify(shard.query.database(), &shard.identity).await?;
+        // A migration on another deployment may have changed a warm isolate's schema.
+        if matches!(operation, Operation::Insert(_)) {
+            validate_key(shard.query.database(), &self.table, &self.key)
+                .await
+                .map_err(binding_error)?;
+        }
         // The column can default to NOCASE even when its primary-key index is BINARY.
         // Only a validated equality predicate reaches this point.
         if matches!(operation, Operation::Find(_)) {
@@ -277,9 +298,48 @@ impl LogicalTable {
             })
     }
 
+    // A missing placement can mean a legacy row, a new ID, or a stale directory.
+    // Probe each distinct destination possible under append-only expansion.
+    async fn locate_unmapped(&self, key: &str, hash: usize) -> Result<&Shard, DatabaseError> {
+        let count = self.shards.len();
+        let recorded = self.shards[0]
+            .query
+            .database()
+            .prepare("SELECT shard_count FROM _laravel_d1_layout WHERE singleton = 1")
+            .first::<usize>(Some("shard_count"))
+            .await
+            .map_err(binding_error)?;
+        if recorded != Some(count) {
+            return Err(binding_error(
+                "Cannot route an unmapped ID without the full D1 shard layout",
+            ));
+        }
+
+        let candidates = (self.initial_shards..=count)
+            .map(|size| hash % size)
+            .collect::<BTreeSet<_>>();
+        let current = &self.shards[hash % count];
+        if candidates.len() == 1 {
+            verify(current.query.database(), &current.identity).await?;
+            return Ok(current);
+        }
+
+        let mut found = None;
+        for index in candidates {
+            let shard = &self.shards[index];
+            if !self.contains(shard, key).await? {
+                continue;
+            }
+            if found.is_some() {
+                return Err(binding_error("The same ID exists on multiple D1 shards"));
+            }
+            found = Some(shard);
+        }
+        Ok(found.unwrap_or(current))
+    }
+
     async fn contains(&self, shard: &Shard, key: &str) -> Result<bool, DatabaseError> {
         verify(shard.query.database(), &shard.identity).await?;
-        // Rows written by the original fixed-layout adapter have no directory entry.
         let sql = format!(
             "select 1 as present from `{}` where `{}` COLLATE BINARY = ?1",
             self.table, self.key

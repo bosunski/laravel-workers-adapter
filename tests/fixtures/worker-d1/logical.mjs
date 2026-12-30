@@ -283,3 +283,164 @@ for (const [field, invalid, claimed, unused] of [
         assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
     });
 }
+
+function aliasDefault() {
+    const config = structuredClone(initial);
+    const primary = config.d1_databases.find(db => db.binding === 'DB');
+    config.d1_databases.find(db => db.binding === 'DB_01').database_id = primary.database_id;
+    return config;
+}
+
+test('logical setup rejects a physical alias of an empty default database', async t => {
+    const app = await start(t, aliasDefault());
+    assert.equal((await app.insert('incident-40')).status, 500);
+    const env = await app.env();
+    assert.deepEqual(await env.DB.prepare("SELECT name FROM sqlite_schema WHERE name = 'incidents'").raw(), []);
+});
+
+test('partition registration rejects a default alias before default migrations', async t => {
+    const app = await start(t, aliasDefault());
+    const response = await app.post('/test/register/DB_01');
+    assert.equal(response.status, 409);
+    assert.equal((await app.post('/test/create/acme')).status, 409);
+    const env = await app.env();
+    assert.deepEqual(await env.DB.prepare("SELECT name FROM sqlite_schema WHERE name = 'labels'").raw(), []);
+});
+
+test('a populated sqliteData table is not an internal SQLite table', async t => {
+    const app = await start(t);
+    const env = await app.env();
+    await env.DB_01.batch([
+        env.DB_01.prepare('CREATE TABLE sqliteData (id INTEGER PRIMARY KEY)'),
+        env.DB_01.prepare('INSERT INTO sqliteData VALUES (42)'),
+    ]);
+    assert.equal((await app.post('/test/register/DB_01')).status, 409);
+    assert.equal((await app.post('/test/create/acme')).status, 409);
+    assert.deepEqual(await env.DB_01.prepare('SELECT id FROM sqliteData').raw(), [[42]]);
+});
+
+test('a missing migration catalog leaves fresh shards available for the corrected connection', async t => {
+    const typo = structuredClone(initial);
+    typo.vars.D1_TABLE_SHARDS.connection = 'incident_stroe';
+    const app = await start(t, typo);
+    assert.equal((await app.insert('incident-40')).status, 500);
+    const before = await app.env();
+    for (const db of [before.DB_01, before.DB_02]) {
+        assert.deepEqual(await db.prepare("SELECT name FROM sqlite_schema WHERE name GLOB '_laravel_d1_*'").raw(), []);
+    }
+
+    await app.update(initial);
+    assert.equal((await app.insert('incident-40')).status, 200);
+    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
+});
+
+test('a trigger that rewrites the ID prevents admission of a routed table', async t => {
+    const app = await start(t);
+    assert.equal((await app.find('missing')).status, 200);
+    const before = await app.env();
+    await before.DB_01.prepare(
+        'CREATE TRIGGER normalize AFTER INSERT ON incidents BEGIN UPDATE incidents SET id = lower(new.id) WHERE id = new.id; END',
+    ).run();
+
+    await app.update(expanded);
+    assert.equal((await app.insert('A')).status, 500);
+    const env = await app.env();
+    assert.deepEqual(await ids(env.DB_01), []);
+    const layout = await env.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards');
+    assert.equal(JSON.parse(layout).shards.length, 2);
+});
+
+test('a lost placement cannot hide or duplicate an incident after another expansion', async t => {
+    const app = await start(t);
+    assert.equal((await app.find('missing')).status, 200);
+    await app.update(expanded);
+    assert.equal((await app.insert('incident-45')).status, 200);
+    const before = await app.env();
+    assert.deepEqual(await ids(before.DB_03), [['incident-45']]);
+    await before.DIRECTORY.prepare("DELETE FROM _laravel_d1_record_placements WHERE record_key = 'incident-45'").run();
+
+    const fourth = structuredClone(expanded);
+    fourth.vars.D1_TABLE_SHARDS.bindings.push('DB_04');
+    fourth.d1_databases.push({ binding: 'DB_04', database_name: 'local-test-shard-04', database_id: crypto.randomUUID() });
+    await app.update(fourth);
+    assert.deepEqual(await (await app.find('incident-45')).json(), { id: 'incident-45' });
+    assert.equal((await app.insert('incident-45')).status, 500);
+
+    const env = await app.env();
+    assert.deepEqual(await ids(env.DB_01), []);
+    assert.deepEqual(await ids(env.DB_02), []);
+    assert.deepEqual(await ids(env.DB_03), [['incident-45']]);
+    assert.deepEqual(await ids(env.DB_04), []);
+});
+
+async function restoreTwoShardDirectory(t) {
+    const app = await start(t);
+    assert.equal((await app.insert('incident-40')).status, 200);
+    const original = await app.env();
+    const previous = await original.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards');
+    await app.update(expanded);
+    assert.equal((await app.insert('incident-45')).status, 200);
+    const before = await app.env();
+    await before.DIRECTORY.batch([
+        before.DIRECTORY.prepare("DELETE FROM _laravel_d1_record_placements WHERE record_key = 'incident-45'"),
+        before.DIRECTORY.prepare('UPDATE _laravel_d1_table_topologies SET shards = ?').bind(previous),
+    ]);
+    return { app, previous };
+}
+
+test('a partial deployment cannot write an ID missing from a restored directory', async t => {
+    const { app } = await restoreTwoShardDirectory(t);
+    await app.update(initial);
+    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
+    assert.equal((await app.find('incident-45')).status, 500);
+    assert.equal((await app.insert('incident-45')).status, 500);
+
+    await app.update(expanded);
+    assert.deepEqual(await (await app.find('incident-45')).json(), { id: 'incident-45' });
+    const env = await app.env();
+    assert.deepEqual(await ids(env.DB_02), []);
+    assert.deepEqual(await ids(env.DB_03), [['incident-45']]);
+});
+
+test('ambiguous records block lookup and reinsertion without reserving a destination', async t => {
+    const app = await start(t);
+    assert.equal((await app.find('missing')).status, 200);
+    await app.update(expanded);
+    assert.equal((await app.find('missing')).status, 200);
+    const env = await app.env();
+    for (const db of [env.DB_02, env.DB_03]) {
+        await db.prepare("INSERT INTO incidents VALUES ('incident-45')").run();
+    }
+
+    assert.equal((await app.find('incident-45')).status, 500);
+    assert.equal((await app.insert('incident-45')).status, 500);
+    assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _laravel_d1_record_placements').raw(), []);
+});
+
+test('a restored directory cannot substitute a different third database', async t => {
+    const { app, previous } = await restoreTwoShardDirectory(t);
+    const replacement = structuredClone(expanded);
+    replacement.d1_databases.find(db => db.binding === 'DB_03').database_id = crypto.randomUUID();
+    await app.update(replacement);
+    assert.equal((await app.insert('incident-45')).status, 500);
+    const blocked = await app.env();
+    assert.equal(await blocked.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards'), previous);
+
+    await app.update(expanded);
+    assert.deepEqual(await (await app.find('incident-45')).json(), { id: 'incident-45' });
+});
+
+test('a warm Worker rejects a trigger added after admission', async t => {
+    const app = await start(t);
+    assert.equal((await app.find('missing')).status, 200);
+    const env = await app.env();
+    await env.DB_01.prepare(
+        'CREATE TRIGGER normalize AFTER INSERT ON incidents BEGIN UPDATE incidents SET id = upper(new.id) WHERE id = new.id; END',
+    ).run();
+
+    assert.equal((await app.insert('incident-40')).status, 500);
+    assert.deepEqual(await ids(env.DB_01), []);
+    await env.DB_01.prepare('DROP TRIGGER normalize').run();
+    assert.equal((await app.insert('incident-40')).status, 200);
+    assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
+});

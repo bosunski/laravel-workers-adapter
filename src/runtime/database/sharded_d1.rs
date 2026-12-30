@@ -256,9 +256,29 @@ impl ShardedD1 {
         env.d1(binding).map_err(|_| ShardedD1Error::MissingBinding)
     }
 
+    // Two binding names can resolve to the same physical D1 database. Mark the
+    // default before any empty-shard claim, even when it has no migrations yet.
+    pub(super) async fn protect_default(env: &Env) -> Result<()> {
+        if !js_sys::Reflect::has(env, &"DB".into()).map_err(Error::from)? {
+            return Ok(());
+        }
+        let database = Self::bound_database(env, "DB")?;
+        if Self::marker(&database).await?.is_some() {
+            return Err(ShardedD1Error::IdentityMismatch);
+        }
+        database
+            .prepare(
+                "CREATE TABLE IF NOT EXISTS _laravel_d1_default (singleton INTEGER PRIMARY KEY)",
+            )
+            .run()
+            .await?;
+        Ok(())
+    }
+
     async fn directory(&self, env: &Env) -> Result<D1Database> {
         let directory = Self::bound_database(env, self.directory)?;
         if !self.directory_ready.get() {
+            Self::protect_default(env).await?;
             directory
                 .batch(vec![
                     directory.prepare(
@@ -348,7 +368,7 @@ impl ShardedD1 {
                      AND NOT EXISTS (
                          SELECT 1 FROM sqlite_schema WHERE name NOT IN
                          ('_laravel_d1_identity', '_laravel_d1_owner', '_cf_KV')
-                         AND name NOT LIKE 'sqlite_%'
+                         AND name NOT GLOB 'sqlite_*'
                      ))
                  ON CONFLICT(singleton) DO NOTHING",
             )
