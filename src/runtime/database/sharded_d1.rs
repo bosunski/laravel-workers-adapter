@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::{cell::Cell, collections::BTreeMap};
 
 use futures_util::lock::Mutex;
 use laravel::{Application, foundation::ApplicationBuilder};
@@ -202,45 +202,23 @@ impl ShardedD1 {
             return self.confirm_partition(env, &shard, partition).await;
         }
 
-        for &(name, _) in &self.shards {
-            let available = directory
+        for shard in self.available_shards(env, &directory).await? {
+            directory
                 .prepare(
-                    "SELECT * FROM _laravel_d1_shards AS shard
-                     WHERE binding = ?1 AND state = 2 AND NOT EXISTS (
-                         SELECT 1 FROM _laravel_d1_placements WHERE binding = shard.binding
-                     )",
+                    "INSERT INTO _laravel_d1_placements (partition_key, binding)
+                     SELECT ?1, binding FROM _laravel_d1_shards
+                     WHERE binding = ?2 AND identity = ?3 AND state = 2
+                     ON CONFLICT DO NOTHING",
                 )
-                .bind(&[name.into()])?
-                .first::<ShardIdentity>(None)
+                .bind(&[
+                    partition.into(),
+                    shard.binding.as_str().into(),
+                    shard.identity.as_str().into(),
+                ])?
+                .run()
                 .await?;
-            if let Some(shard) = available {
-                let marker = Self::verify_identity(
-                    &Self::bound_database(env, name)?,
-                    &shard.binding,
-                    &shard.identity,
-                )
-                .await?;
-                if marker.partition_key.is_some() {
-                    // A concurrent claim or a directory restore may explain the discrepancy.
-                    continue;
-                }
-                directory
-                    .prepare(
-                        "INSERT INTO _laravel_d1_placements (partition_key, binding)
-                         SELECT ?1, binding FROM _laravel_d1_shards
-                         WHERE binding = ?2 AND identity = ?3 AND state = 2
-                         ON CONFLICT DO NOTHING",
-                    )
-                    .bind(&[
-                        partition.into(),
-                        name.into(),
-                        shard.identity.as_str().into(),
-                    ])?
-                    .run()
-                    .await?;
-                if let Some(assigned) = Self::placement(&directory, partition).await? {
-                    return self.confirm_partition(env, &assigned, partition).await;
-                }
+            if let Some(assigned) = Self::placement(&directory, partition).await? {
+                return self.confirm_partition(env, &assigned, partition).await;
             }
         }
 
@@ -249,6 +227,77 @@ impl ShardedD1 {
             .await?
             .ok_or(ShardedD1Error::NoCapacity)?;
         self.confirm_partition(env, &assigned, partition).await
+    }
+
+    // Check every apparently free database before choosing one. A directory
+    // restore can hide a physical owner later in the configured binding list.
+    async fn available_shards(
+        &self,
+        env: &Env,
+        directory: &D1Database,
+    ) -> Result<Vec<ShardIdentity>> {
+        #[derive(Deserialize)]
+        struct Registration {
+            #[serde(flatten)]
+            shard: ShardIdentity,
+            partition_key: Option<String>,
+        }
+
+        let mut registrations = directory
+            .prepare(
+                "SELECT shard.*, placement.partition_key FROM _laravel_d1_shards AS shard
+                 LEFT JOIN _laravel_d1_placements AS placement USING (binding)",
+            )
+            .all()
+            .await?
+            .results::<Registration>()?
+            .into_iter()
+            .map(|entry| (entry.shard.binding.clone(), entry))
+            .collect::<BTreeMap<_, _>>();
+
+        let mut available = Vec::new();
+        for &(name, _) in &self.shards {
+            let entry = registrations.remove(name);
+            if entry
+                .as_ref()
+                .is_some_and(|row| row.partition_key.is_some())
+            {
+                continue;
+            }
+
+            // Even the registration may have been lost in a directory restore.
+            let database = Self::bound_database(env, name)?;
+            let marker = match &entry {
+                Some(row) => Self::verify_identity(&database, name, &row.shard.identity).await?,
+                None => {
+                    let Some(marker) = Self::marker(&database).await? else {
+                        continue;
+                    };
+                    marker
+                }
+            };
+            if let Some(owner) = marker.partition_key {
+                // A concurrent claim commits its directory row before writing
+                // the physical marker. Only a matching placement is safe.
+                let current = Self::placement(directory, &owner).await?;
+                if !current.is_some_and(|row| {
+                    row.binding == marker.binding && row.identity == marker.identity
+                }) {
+                    return Err(ShardedD1Error::PartitionMismatch);
+                }
+            } else if let Some(row) = entry
+                && row.shard.state == 2
+            {
+                available.push(row.shard);
+            }
+        }
+        if registrations
+            .values()
+            .any(|row| row.partition_key.is_none())
+        {
+            return Err(ShardedD1Error::MissingBinding);
+        }
+        Ok(available)
     }
 
     /// Boot Laravel on an existing, authorized partition. This never allocates a shard.

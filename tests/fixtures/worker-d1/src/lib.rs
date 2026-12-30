@@ -58,7 +58,9 @@ fn result_response(result: Result<(), ShardedD1Error>) -> worker::Result<Respons
         Err(error) => {
             let status = match error {
                 ShardedD1Error::UnknownPartition => 404,
-                ShardedD1Error::NoCapacity | ShardedD1Error::IdentityMismatch => 409,
+                ShardedD1Error::NoCapacity
+                | ShardedD1Error::IdentityMismatch
+                | ShardedD1Error::PartitionMismatch => 409,
                 ShardedD1Error::MissingBinding => 503,
                 _ => 500,
             };

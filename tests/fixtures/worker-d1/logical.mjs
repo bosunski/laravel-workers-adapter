@@ -549,3 +549,47 @@ test('a directory rollback retains all shard counts published before recovery', 
     assert.equal((await app.insert('incident-45')).status, 500);
     assert.deepEqual(await ids(env.DB_03), [['incident-45']]);
 });
+
+test('a directory rollback cannot move a partition to an earlier available shard', async t => {
+    const app = await start(t, partitionsOnly());
+    assert.equal((await app.post('/test/register/DB_02')).status, 204);
+    assert.equal((await app.post('/test/create/acme')).status, 204);
+    const write = await app.post('/api/shards/expanded/acme', {
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify('private'),
+    });
+    assert.equal(write.status, 200);
+    assert.equal((await app.post('/test/register/DB_01')).status, 204);
+    const original = await app.env();
+    await original.DIRECTORY.prepare("DELETE FROM _laravel_d1_placements WHERE partition_key = 'acme'").run();
+
+    const restarted = partitionsOnly();
+    restarted.vars.REVISION = 'restored';
+    await app.update(restarted);
+    const retry = await app.post('/test/create/acme');
+    assert.equal(retry.status, 409);
+    assert.equal(await retry.text(), 'The D1 shard owner does not match the directory.');
+
+    const env = await app.env();
+    assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _laravel_d1_placements').raw(), []);
+    assert.deepEqual(await env.DB_01.prepare('SELECT partition_key FROM _laravel_d1_identity').raw(), [[null]]);
+    assert.deepEqual(await env.DB_02.prepare('SELECT partition_key FROM _laravel_d1_identity').raw(), [['acme']]);
+    assert.deepEqual(await env.DB_02.prepare('SELECT key, value FROM labels').raw(), [['shared-id', 'private']]);
+});
+
+test('a rollback before registration still detects an owner on a configured database', async t => {
+    const app = await assignedPartition(t);
+    assert.equal((await app.post('/test/register/DB_02')).status, 204);
+    const env = await app.env();
+    await env.DIRECTORY.batch([
+        env.DIRECTORY.prepare("DELETE FROM _laravel_d1_placements WHERE partition_key = 'acme'"),
+        env.DIRECTORY.prepare("DELETE FROM _laravel_d1_registrations WHERE binding = 'DB_01'"),
+        env.DIRECTORY.prepare("DELETE FROM _laravel_d1_shards WHERE binding = 'DB_01'"),
+    ]);
+
+    const retry = await app.post('/test/create/acme');
+    assert.equal(retry.status, 409);
+    assert.equal(await retry.text(), 'The D1 shard owner does not match the directory.');
+    assert.deepEqual(await env.DB_02.prepare('SELECT partition_key FROM _laravel_d1_identity').raw(), [[null]]);
+    assert.deepEqual(await env.DB_01.prepare('SELECT key, value FROM labels').raw(), [['shared-id', 'private']]);
+});
