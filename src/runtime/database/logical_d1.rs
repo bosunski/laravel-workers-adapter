@@ -1,3 +1,4 @@
+mod buckets;
 mod directory;
 mod read;
 mod write;
@@ -27,9 +28,19 @@ use super::{
     sharded_d1::{ShardMarker, ShardedD1, initialization_guard},
 };
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+enum Routing {
+    #[default]
+    Directory,
+    BucketsV1,
+}
+
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Topology {
+    #[serde(default)]
+    routing: Routing,
     connection: String,
     table: String,
     key: String,
@@ -87,7 +98,13 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
             ];
             bindings.extend(databases.iter().map(|db| db.database().as_ref().clone()));
 
-            let directory = Directory::new(directory, topology.connection.clone());
+            // The prefix cannot be a configured connection identifier. This also
+            // separates owner tokens from historical table scopes.
+            let namespace = match topology.routing {
+                Routing::Directory => topology.connection.clone(),
+                Routing::BucketsV1 => format!("buckets-v1:{}", topology.connection),
+            };
+            let directory = Directory::new(directory, namespace);
             let cache = INITIALIZED.with(Rc::clone);
             let mut cached = initialization_guard(&cache).await.map_err(binding_error)?;
             let active = match cached.as_ref() {
@@ -166,6 +183,9 @@ async fn prepare_shards(
             ),
         };
         let published_count = layout.shards.len();
+        if topology.routing == Routing::BucketsV1 {
+            buckets::check_layout(&layout, databases.len())?;
+        }
         for (index, (database, name)) in databases.iter().zip(&topology.bindings).enumerate() {
             let published = layout
                 .shards
@@ -176,6 +196,9 @@ async fn prepare_shards(
                 .map_err(binding_error)?;
             if marker.partition_key.is_some() {
                 return Err(binding_error("D1 shard already belongs to a partition").into());
+            }
+            if topology.routing == Routing::BucketsV1 {
+                buckets::prepare(database.database(), &layout, published_count == 0).await?;
             }
             if index >= published_count {
                 layout.shards.push(marker);
@@ -201,6 +224,9 @@ async fn prepare_shards(
             validated_schema(database.database(), topology)
                 .await
                 .map_err(binding_error)?;
+            if topology.routing == Routing::BucketsV1 && published_count == 0 {
+                buckets::require_empty(database.database(), &topology.table).await?;
+            }
         }
 
         // A database can receive rows only after its schema is ready and its identity is published.
@@ -243,27 +269,6 @@ async fn validated_schema(database: &D1Database, topology: &Topology) -> worker:
     ))
 }
 
-async fn verified_owner(
-    database: &D1Database,
-    identity: &ShardMarker,
-) -> Result<String, DatabaseError> {
-    database
-        .prepare(
-            "SELECT owner FROM _laravel_d1_identity JOIN _laravel_d1_owner USING (singleton)
-             WHERE singleton = 1
-             AND binding = ?1 AND identity = ?2 AND partition_key IS NULL",
-        )
-        .bind(&[
-            identity.binding.as_str().into(),
-            identity.identity.as_str().into(),
-        ])
-        .map_err(binding_error)?
-        .first(Some("owner"))
-        .await
-        .map_err(binding_error)?
-        .ok_or_else(|| binding_error("D1 shard identity does not match the logical layout"))
-}
-
 struct Shard {
     query: D1Sqlite,
     identity: ShardMarker,
@@ -296,27 +301,40 @@ impl LogicalTable {
                 "Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups, updates and deletes, filtered or ordered reads and counts",
             ));
         };
+        let buckets = self.topology.routing == Routing::BucketsV1;
+        let inserting = matches!(operation, Operation::Insert(_));
         let shard = match operation {
-            Operation::Find(key) => {
-                let shard = self.find_target(key).await?;
-                // The column can default to NOCASE even with a BINARY key index.
-                statement.sql = statement.sql.replacen(" = ?", " COLLATE BINARY = ?", 1);
-                shard
+            Operation::Find(key) | Operation::Insert(key) if buckets => {
+                self.bucket_target(key).await?
             }
-            Operation::Insert(key) => {
-                let shard = self.insert_target(key).await?;
-                // Override schema-level REPLACE policies, including on concurrent retries.
-                statement.sql = statement
-                    .sql
-                    .replacen("insert into ", "insert or abort into ", 1);
-                shard
-            }
+            Operation::Find(key) => self.find_target(key).await?,
+            Operation::Insert(key) => self.insert_target(key).await?,
         };
-        if returns_rows {
-            shard.query.query(statement).await
+        if inserting {
+            // Override schema-level REPLACE policies, including on concurrent retries.
+            statement.sql = statement
+                .sql
+                .replacen("insert into ", "insert or abort into ", 1);
+            if buckets {
+                self.fence_insert(&mut statement)?;
+            }
         } else {
-            shard.query.execute(statement).await
+            // The column can default to NOCASE even with a BINARY key index.
+            statement.sql = statement.sql.replacen(" = ?", " COLLATE BINARY = ?", 1);
         }
+
+        let result = if returns_rows {
+            shard.query.query(statement).await?
+        } else {
+            shard.query.execute(statement).await?
+        };
+        if buckets && inserting && result.rows_affected != 1 {
+            return Err(binding_error("D1 bucket insert was fenced"));
+        }
+        if buckets && !inserting {
+            self.check_generation(shard).await?;
+        }
+        Ok(result)
     }
 
     // A warm isolate can predate an expansion. A restored directory can
@@ -338,6 +356,16 @@ impl LogicalTable {
             return Err(binding_error("No published D1 layout for this model"));
         };
         let identities = self.shards.iter().map(|shard| &shard.identity);
+        if self.topology.routing == Routing::BucketsV1 {
+            if live.published_sizes != self.published_sizes
+                || recorded
+                    .as_ref()
+                    .is_none_or(|layout| layout.published_sizes != self.published_sizes)
+            {
+                return Err(binding_error("D1 bucket history changed"));
+            }
+            self.check_generation(&self.shards[0]).await?;
+        }
         if !live.shards.iter().eq(identities)
             || recorded.is_none_or(|history| history.shards != live.shards)
         {
@@ -348,6 +376,24 @@ impl LogicalTable {
         Ok(())
     }
 
+    async fn verified_owner(&self, shard: &Shard) -> Result<String, DatabaseError> {
+        shard.query.database()
+            .prepare(format!(
+                "SELECT owner FROM _laravel_d1_identity JOIN _laravel_d1_owner USING (singleton)
+                 WHERE singleton = 1 AND binding = ?1 AND identity = ?2 AND partition_key IS NULL{}",
+                self.generation_predicate()
+            ))
+            .bind(&[
+                shard.identity.binding.as_str().into(),
+                shard.identity.identity.as_str().into(),
+            ])
+            .map_err(binding_error)?
+            .first(Some("owner"))
+            .await
+            .map_err(binding_error)?
+            .ok_or_else(|| binding_error("D1 shard identity does not match the logical layout"))
+    }
+
     async fn validate_owners(&self) -> Result<(), DatabaseError> {
         let (first, rest) = self
             .shards
@@ -355,13 +401,13 @@ impl LogicalTable {
             .ok_or_else(|| binding_error("No D1 shards available"))?;
         self.verify_layout().await?;
 
-        let owner = verified_owner(first.query.database(), &first.identity).await?;
+        let owner = self.verified_owner(first).await?;
         self.directory
             .verify_owner(&owner)
             .await
             .map_err(binding_error)?;
         for shard in rest {
-            if verified_owner(shard.query.database(), &shard.identity).await? != owner {
+            if self.verified_owner(shard).await? != owner {
                 return Err(binding_error("D1 shards have different owners"));
             }
         }
@@ -416,7 +462,7 @@ impl LogicalTable {
             .map_err(binding_error)?;
         let mut placement = self.directory.lookup(key).await.map_err(binding_error)?;
         if let Some(state) = &state {
-            if verified_owner(first.query.database(), &first.identity).await? != state.owner {
+            if self.verified_owner(first).await? != state.owner {
                 return Err(binding_error("D1 verification owner changed"));
             }
             self.directory
@@ -440,7 +486,7 @@ impl LogicalTable {
             Some(binding) => self.binding(&binding)?,
             None => self.locate_unmapped(key, stable_hash(key)).await?,
         };
-        let owner = verified_owner(shard.query.database(), &shard.identity).await?;
+        let owner = self.verified_owner(shard).await?;
         if state.is_some_and(|state| state.owner != owner) {
             return Err(binding_error("D1 verification owner changed"));
         }
@@ -471,7 +517,7 @@ impl LogicalTable {
             .collect::<BTreeSet<_>>();
         let current = &self.shards[hash % count];
         if candidates.len() == 1 {
-            verified_owner(current.query.database(), &current.identity).await?;
+            self.verified_owner(current).await?;
             return Ok(current);
         }
 

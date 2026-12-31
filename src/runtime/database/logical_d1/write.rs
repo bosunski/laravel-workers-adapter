@@ -1,15 +1,15 @@
 use std::collections::BTreeSet;
 
 use super::{
-    DatabaseError, LogicalTable, Shard, SqliteBinding, SqliteCell, SqliteResponse, SqliteStatement,
-    binding_error, column_name, stable_hash, validated_schema, verified_owner,
+    DatabaseError, LogicalTable, Routing, Shard, SqliteBinding, SqliteCell, SqliteResponse,
+    SqliteStatement, binding_error, column_name, stable_hash, validated_schema,
 };
 
 impl LogicalTable {
     pub(super) async fn insert_target(&self, key: &str) -> Result<&Shard, DatabaseError> {
         self.verify_layout().await?;
         let first = &self.shards[0];
-        let owner = verified_owner(first.query.database(), &first.identity).await?;
+        let owner = self.verified_owner(first).await?;
         self.directory
             .verify_owner(&owner)
             .await
@@ -56,7 +56,7 @@ impl LogicalTable {
         }
         .map_err(binding_error)?;
         let shard = self.binding(&binding)?;
-        if verified_owner(shard.query.database(), &shard.identity).await? != owner {
+        if self.verified_owner(shard).await? != owner {
             return Err(binding_error("D1 shard owner changed"));
         }
         let schema = validated_schema(shard.query.database(), &self.topology)
@@ -114,11 +114,23 @@ impl LogicalTable {
         };
         statement.sql = format!("{action} where `{column}` COLLATE BINARY = ?");
 
-        let target = self.write_target(key, deleting).await?;
+        if self.topology.routing == Routing::BucketsV1 {
+            let target = self.bucket_target(key).await?;
+            self.reject_cascade(target, deleting).await?;
+            statement.sql.push_str(&self.generation_predicate());
+            let response = target.query.execute(statement).await?;
+            if response.rows_affected == 0 {
+                self.check_generation(target).await?;
+            }
+            return Ok(response);
+        }
+
+        let target = self.write_target(key).await?;
+        self.reject_cascade(target, deleting).await?;
         target.query.execute(statement).await
     }
 
-    async fn write_target(&self, key: &str, deleting: bool) -> Result<&Shard, DatabaseError> {
+    async fn write_target(&self, key: &str) -> Result<&Shard, DatabaseError> {
         let schema = self.validate_shards().await?;
         self.directory
             .verification(self.shards[0].query.database())
@@ -137,7 +149,7 @@ impl LogicalTable {
         // Finish all fallible cross-database checks before the single write.
         self.verify_layout().await?;
         let database = target.query.database();
-        verified_owner(database, &target.identity).await?;
+        self.verified_owner(target).await?;
         if validated_schema(database, &self.topology)
             .await
             .map_err(binding_error)?
@@ -145,6 +157,11 @@ impl LogicalTable {
         {
             return Err(binding_error("D1 table changed during write preparation"));
         }
+        Ok(target)
+    }
+
+    async fn reject_cascade(&self, target: &Shard, deleting: bool) -> Result<(), DatabaseError> {
+        let database = target.query.database();
         // A child table can cascade back into the logical table and move
         // a primary key even when no assignment names it. Stop at the first
         // mutating edge, including self-references and indirect cycles.
@@ -169,7 +186,7 @@ impl LogicalTable {
                 "Sharded D1 writes cannot cascade to other rows",
             ));
         }
-        Ok(target)
+        Ok(())
     }
 }
 

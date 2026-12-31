@@ -1,0 +1,140 @@
+use super::{
+    D1Database, DatabaseError, Layout, LogicalTable, Routing, Shard, SqliteStatement,
+    binding_error, stable_hash, validated_schema,
+};
+
+const BUCKETS: usize = 16_384;
+
+pub(super) fn check_layout(layout: &Layout, count: usize) -> Result<(), DatabaseError> {
+    if count > BUCKETS
+        || count != layout.initial_shards
+        || (!layout.shards.is_empty() && count != layout.shards.len())
+    {
+        return Err(binding_error(
+            "D1 buckets require the exact published layout",
+        ));
+    }
+    Ok(())
+}
+
+// The first generation distributes buckets round-robin. The base size and
+// generation encode the map without storing a placement for every model.
+pub(super) async fn prepare(
+    database: &D1Database,
+    layout: &Layout,
+    fresh: bool,
+) -> Result<(), DatabaseError> {
+    if fresh {
+        database
+            .batch(vec![
+                database.prepare(
+                    "CREATE TABLE IF NOT EXISTS _laravel_d1_buckets (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    base INTEGER NOT NULL, generation INTEGER NOT NULL
+                )",
+                ),
+                database
+                    .prepare(
+                        "INSERT INTO _laravel_d1_buckets VALUES (1, ?1, ?1)
+                 ON CONFLICT(singleton) DO NOTHING",
+                    )
+                    .bind(&[(layout.initial_shards as u32).into()])
+                    .map_err(binding_error)?,
+            ])
+            .await
+            .map_err(binding_error)?;
+    }
+    check(database, layout.initial_shards, layout.initial_shards).await
+}
+
+// A missing publication or a data-seeding migration must never turn
+// existing rows into a fresh, implicitly trusted distribution.
+pub(super) async fn require_empty(database: &D1Database, table: &str) -> Result<(), DatabaseError> {
+    let present = database
+        .prepare(format!("SELECT 1 AS present FROM `{table}` LIMIT 1"))
+        .first::<u32>(Some("present"))
+        .await
+        .map_err(binding_error)?;
+    if present.is_some() {
+        return Err(binding_error("A new D1 bucket layout needs empty tables"));
+    }
+    Ok(())
+}
+
+fn guard(base: usize, generation: usize) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM _laravel_d1_buckets
+        WHERE singleton = 1 AND base = {base} AND generation = {generation})"
+    )
+}
+
+async fn check(database: &D1Database, base: usize, generation: usize) -> Result<(), DatabaseError> {
+    let ready = database
+        .prepare(format!("SELECT {} AS ready", guard(base, generation)))
+        .first::<u32>(Some("ready"))
+        .await
+        .map_err(binding_error)?;
+    if ready != Some(1) {
+        return Err(binding_error("D1 bucket generation is inactive"));
+    }
+    Ok(())
+}
+
+impl LogicalTable {
+    pub(super) fn generation_predicate(&self) -> String {
+        match self.topology.routing {
+            Routing::Directory => String::new(),
+            Routing::BucketsV1 => format!(" AND {}", guard(self.shards.len(), self.shards.len())),
+        }
+    }
+
+    pub(super) async fn check_generation(&self, shard: &Shard) -> Result<(), DatabaseError> {
+        check(shard.query.database(), self.shards.len(), self.shards.len()).await
+    }
+
+    pub(super) async fn bucket_target(&self, key: &str) -> Result<&Shard, DatabaseError> {
+        self.verify_layout().await?;
+        let bucket = stable_hash(key) % BUCKETS;
+        let target = &self.shards[bucket % self.shards.len()];
+        let database = target.query.database();
+        let owner = self.verified_owner(target).await?;
+        self.directory
+            .verify_owner(&owner)
+            .await
+            .map_err(binding_error)?;
+        let schema = validated_schema(database, &self.topology)
+            .await
+            .map_err(binding_error)?;
+        let first = &self.shards[0];
+        if first.identity != target.identity
+            && (self.verified_owner(first).await? != owner
+                || validated_schema(first.query.database(), &self.topology)
+                    .await
+                    .map_err(binding_error)?
+                    != schema)
+        {
+            return Err(binding_error("D1 bucket owner or schema changed"));
+        }
+        Ok(target)
+    }
+
+    pub(super) fn fence_insert(
+        &self,
+        statement: &mut SqliteStatement,
+    ) -> Result<(), DatabaseError> {
+        // Only the validated, single-row VALUES form reaches this branch.
+        // Keep RETURNING and the local fence in the same statement.
+        let (columns, values) = statement
+            .sql
+            .split_once(") values (")
+            .ok_or_else(|| binding_error("Invalid D1 bucket insert"))?;
+        let (values, returning) = values
+            .split_once(')')
+            .ok_or_else(|| binding_error("Invalid D1 bucket values"))?;
+        statement.sql = format!(
+            "{columns}) select {values} where {}{returning}",
+            guard(self.shards.len(), self.shards.len())
+        );
+        Ok(())
+    }
+}

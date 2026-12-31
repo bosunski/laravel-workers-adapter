@@ -2356,3 +2356,145 @@ for (const [reason, binding, sql] of [
         assert.deepEqual(await ids(env.DB_02), []);
     });
 }
+
+function bucketConfig(config = initial) {
+    const next = structuredClone(config);
+    next.vars.D1_TABLE_SHARDS.routing = 'buckets-v1';
+    return next;
+}
+
+async function reportColumns(database) {
+    await database.batch([
+        database.prepare('ALTER TABLE incidents ADD COLUMN title TEXT'),
+        database.prepare('ALTER TABLE incidents ADD COLUMN priority INTEGER NOT NULL DEFAULT 0'),
+    ]);
+}
+
+test('bucket model and table writes route by exact UTF-8 bytes without placements', async t => {
+    const app = await start(t, bucketConfig(expanded));
+    assert.deepEqual(await allIncidents(app), []);
+    const env = await app.env();
+    for (const binding of env.D1_TABLE_SHARDS.bindings) {
+        await reportColumns(env[binding]);
+    }
+
+    for (const id of ['A', 'a', 'ć', 'incident-40', 'retry']) {
+        assert.deepEqual(await (await app.insert(id)).json(), { id });
+        assert.deepEqual(await (await app.find(id)).json(), { id });
+    }
+    assert.deepEqual(await ids(env.DB_01), [['A'], ['incident-40'], ['ć']]);
+    assert.deepEqual(await ids(env.DB_02), [['a']]);
+    assert.deepEqual(await ids(env.DB_03), [['retry']]);
+
+    assert.deepEqual(await (await app.post('/api/reports/update/retry')).json(),
+        { id: 'retry', title: 'resolved', priority: 7 });
+    assert.equal((await app.insert('retry')).status, 500);
+    assert.deepEqual(await env.DB_03.prepare('SELECT * FROM incidents').raw(), [['retry', 'resolved', 7]]);
+    assert.equal(await (await app.post('/api/reports/update-table/A')).json(), 1);
+    assert.equal(await (await app.post('/api/reports/update-table/missing')).json(), 0);
+    assert.equal(await (await app.post('/api/reports/delete-table/a')).json(), 1);
+    assert.equal(await (await app.post('/api/reports/delete-table/a')).json(), 0);
+    assert.equal(await (await app.post('/api/reports/delete/retry')).json(), null);
+    assert.deepEqual(await ids(env.DB_01), [['A'], ['incident-40'], ['ć']]);
+    assert.deepEqual(await ids(env.DB_02), []);
+    assert.deepEqual(await ids(env.DB_03), []);
+    assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _laravel_d1_record_placements').raw(), []);
+    assert.deepEqual(await env.DB_01.prepare("SELECT name FROM sqlite_schema WHERE name = '_laravel_d1_witnesses'").raw(), []);
+    assert.equal(await (await app.post('/api/reports/update-selected/A')).json(), 1);
+    assert.equal((await reportResponse(app, 'page-20')).total, 1);
+});
+
+for (const [label, original, next] of [
+    ['adopting a populated directory layout', initial, bucketConfig()],
+    ['reverting to placement routing', bucketConfig(), initial],
+    ['appending a shard online', bucketConfig(), bucketConfig(expanded)],
+    ['dropping a shard', bucketConfig(expanded), bucketConfig()],
+]) {
+    test('bucket isolation rejects ' + label, async t => {
+        const app = await start(t, original);
+        assert.equal((await app.insert('incident-40')).status, 200);
+
+        await app.update(next);
+        assert.equal((await app.insert('incident-41')).status, 500);
+        assert.equal((await app.find('incident-40')).status, 500);
+
+        await app.update(original);
+        assert.deepEqual(await allIncidents(app), [{ id: 'incident-40' }]);
+    });
+}
+
+for (const [label, sql] of [
+    ['stale generation', 'UPDATE _laravel_d1_buckets SET generation = 0'],
+    ['foreign owner', "UPDATE _laravel_d1_owner SET owner = 'other'"],
+    ['foreign identity', "UPDATE _laravel_d1_identity SET identity = 'other'"],
+    ['schema mismatch', 'ALTER TABLE incidents ADD COLUMN unexpected TEXT'],
+    ['trigger', 'CREATE TRIGGER unsafe AFTER INSERT ON incidents BEGIN DELETE FROM incidents; END'],
+]) {
+    test('warm bucket CRUD fails closed on a ' + label, async t => {
+        const app = await start(t, bucketConfig());
+        assert.equal((await app.insert('incident-41')).status, 200);
+        const { DB_01, DB_02 } = await app.env();
+        await reportColumns(DB_01);
+        await reportColumns(DB_02);
+        await DB_02.prepare(sql).run();
+
+        assert.equal((await app.find('incident-41')).status, 500);
+        assert.equal((await app.insert('retry')).status, 500);
+        assert.equal((await app.post('/api/reports/update-table/incident-41')).status, 500);
+        assert.equal((await app.post('/api/reports/delete-table/incident-41')).status, 500);
+        assert.deepEqual(await DB_02.prepare('SELECT id, title, priority FROM incidents').raw(), [['incident-41', null, 0]]);
+    });
+}
+
+test('bucket writes reject cascades, key changes and broad predicates', async t => {
+    const app = await start(t, bucketConfig());
+    assert.equal((await app.insert('incident-40')).status, 200);
+    const { DB_01 } = await app.env();
+    await DB_01.prepare('CREATE TABLE child (parent TEXT REFERENCES incidents(id) ON DELETE CASCADE)').run();
+
+    for (const path of ['move-key', 'broad-update', 'broad-delete', 'delete-table/incident-40']) {
+        assert.equal((await app.post('/api/reports/' + path)).status, 500);
+    }
+    assert.deepEqual(await ids(DB_01), [['incident-40']]);
+});
+
+test('bucket scans reject a stale generation on an empty non-reference shard', async t => {
+    const app = await start(t, bucketConfig());
+    assert.equal((await app.insert('incident-40')).status, 200);
+    const { DB_01, DB_02 } = await app.env();
+    await reportColumns(DB_01);
+    await reportColumns(DB_02);
+    await DB_02.prepare('UPDATE _laravel_d1_buckets SET generation = 1').run();
+
+    for (const path of ['incidents', 'reports/counts', 'reports/simple', 'reports/page-20']) {
+        assert.equal((await app.get('/api/' + path)).status, 500);
+    }
+
+    const extra = Array.from({ length: 97 }, (_, index) => 'extra_' + index + ' TEXT');
+    for (const db of [DB_01, DB_02]) {
+        await db.batch([
+            db.prepare('ALTER TABLE incidents RENAME TO previous'),
+            db.prepare('CREATE TABLE incidents (id TEXT PRIMARY KEY, title TEXT, priority INTEGER, ' + extra.join(', ') + ')'),
+        ]);
+    }
+
+    assert.equal((await app.get('/api/reports/table-page')).status, 500);
+});
+
+test('a second fresh bucket layout cannot adopt populated shards after a lost publication', async t => {
+    const config = bucketConfig();
+    const app = await start(t, config);
+    assert.equal((await app.insert('incident-41')).status, 200);
+    const { DIRECTORY } = await app.env();
+    await DIRECTORY.prepare('DELETE FROM _laravel_d1_table_topologies').run();
+
+    const reordered = revision(config, 1);
+    reordered.vars.D1_TABLE_SHARDS.bindings.reverse();
+    await app.update(reordered);
+    assert.equal((await app.insert('incident-41')).status, 500);
+
+    const env = await app.env();
+    assert.deepEqual(await ids(env.DB_01), []);
+    assert.deepEqual(await ids(env.DB_02), [['incident-41']]);
+    assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _laravel_d1_table_topologies').raw(), []);
+});

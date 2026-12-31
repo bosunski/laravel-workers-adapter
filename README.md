@@ -277,6 +277,29 @@ Verified keys are limited to 128 KiB of UTF-8. Recover before resuming
 traffic after expansion, restores, schema changes or writes outside the
 adapter. Cold initialization still visits each configured shard.
 
+#### Fixed virtual buckets (prototype)
+
+For a **new** logical table on fresh databases, add `"routing": "buckets-v1"`
+to `D1_TABLE_SHARDS`. Keep the same models, migrations and queries. The
+default remains directory routing. Each mode has a separate owner token and
+layout. Changing the option cannot migrate existing data.
+
+The adapter hashes the exact UTF-8 bytes of the ID with 32-bit FNV-1a,
+takes the remainder modulo 16,384, then distributes those buckets round-robin.
+The initial shard count encodes the whole map. Each shard stores one generation
+for all its buckets. A warm insert checks the directory and first shard, then
+writes to the owner with a generation predicate in the statement. There are
+no per-ID reservations. A retry after a lost response can hit the primary
+key. Read back the ID before deciding how to proceed.
+
+Use only adapter writes and the exact published binding list. Cold starts
+still visit every shard, and global queries still fan out. The directory
+and first shard remain shared read dependencies. Online expansion and
+placement maintenance are unsupported in this mode. Stop traffic after
+any restore or external write until physical ownership and contents have
+been independently checked. The generation cannot detect lost rows or a
+restore within the same generation.
+
 ### Durable Objects with HTTP and RPC
 
 Enable `do-database`. First setup with this feature also adds

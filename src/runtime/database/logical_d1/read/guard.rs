@@ -115,9 +115,10 @@ impl<'a> ReadContext<'a> {
         // Keep D1's positional headers and blob values. The window runs over
         // the limited result, transmitting the definition only once. The last
         // column distinguishes an empty LEFT JOIN from a row with a NULL key.
+        let generation = self.table.generation_predicate();
         let sql = format!(
             "SELECT CASE WHEN row_number() OVER () = 1 THEN guard.definition END, payload.*
-             FROM ({VERIFIED_SHARD} AND owner COLLATE BINARY = ?5) CROSS JOIN ({SCHEMA_SQL}) AS guard
+             FROM ({VERIFIED_SHARD} AND owner COLLATE BINARY = ?5{generation}) CROSS JOIN ({SCHEMA_SQL}) AS guard
              LEFT JOIN (SELECT data.*, 1 AS present FROM ({sql}) AS data) AS payload ON 1"
         );
         let mut bindings = vec![
