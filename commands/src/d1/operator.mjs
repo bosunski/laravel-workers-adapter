@@ -60,8 +60,8 @@ async function metadata(query, marker, owner, base) {
 }
 
 const definitions = `SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL
-    AND name != '_cf_KV' AND name NOT GLOB 'sqlite_*' AND name != '_laravel_d1_layout'
-    ORDER BY type DESC, name`;
+    AND name != '_cf_KV' AND name NOT GLOB 'sqlite_*'
+    ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, name`;
 
 async function auditTotals(query, binding, topology) {
     const { column, minimum } = topology.totals;
@@ -75,7 +75,8 @@ async function auditTotals(query, binding, topology) {
 async function auditSchema(query, binding, input) {
     const { topology, names, schema, totals } = input;
     const { table, key } = topology;
-    const ddl = await query(binding, definitions);
+    const rows = await query(binding, definitions);
+    const ddl = rows.filter(row => binding !== topology.bindings[0] || row.name !== '_laravel_d1_layout');
     const application = ddl.filter(row => row.tbl_name === table && row.type !== 'trigger');
     const internal = ddl.filter(row => row.tbl_name !== table && row.type !== 'trigger'
         && row.name !== '_laravel_d1_totals');
@@ -280,10 +281,14 @@ export async function prepare(query, plan, layout) {
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         revision TEXT NOT NULL, owner TEXT NOT NULL, definition TEXT NOT NULL,
         ledger TEXT NOT NULL, layout TEXT NOT NULL)`);
-    const issued = await one(query, topology.directory, `INSERT OR REPLACE INTO _laravel_d1_prepared
+    const issued = await one(query, topology.directory, `INSERT INTO _laravel_d1_prepared
         SELECT 1, ?, ?, ?, ?, shards FROM _laravel_d1_table_topologies
-        WHERE connection = ? AND shards = ? RETURNING revision`,
-        revision, owner, definition, ledger, format + ':' + topology.connection, layout);
+        WHERE connection = ? AND shards = ?
+        ON CONFLICT(singleton) DO UPDATE SET revision = excluded.revision,
+            definition = excluded.definition, ledger = excluded.ledger, layout = excluded.layout
+        WHERE owner = excluded.owner AND revision IN (?, ?) RETURNING revision`,
+        revision, owner, definition, ledger, format + ':' + topology.connection, layout,
+        topology.prepared?.revision ?? revision, revision);
     same(issued.revision, revision, 'Prepared revision changed');
     return { revision, owner, definition, ledger };
 }
@@ -370,7 +375,8 @@ export async function expandLayout(query, input, plan, checkpoint) {
         if (topology.prepared) {
             const issued = await one(query, topology.directory, `SELECT revision, owner, definition, ledger
                 FROM _laravel_d1_prepared WHERE singleton = 1 AND layout = ?`, expanded);
-            same(issued.revision, plan.revision, 'A different prepared revision is active');
+            same(issued, { revision: plan.revision, owner: plan.owner, ledger: plan.schema.ledger,
+                definition: plan.schema.definition }, 'A different prepared revision is active');
             plan.prepared = issued;
         }
         return;
@@ -411,15 +417,21 @@ export async function audit(query, input, routing, pendingRevision) {
         same(schema, plan.schema, 'Unequal schema or migration ledger on ' + marker.binding);
         plan.sources.push(await scanSource(query, plan, index));
     }
-    if (topology.prepared) {
-        const issued = await one(query, topology.directory, `SELECT revision, owner, definition, ledger
-            FROM _laravel_d1_prepared WHERE singleton = 1 AND layout = ?`, live.shards);
-        if (!pendingRevision || issued.revision !== pendingRevision) {
-            same(issued, topology.prepared, 'Prepared deployment changed');
+    const registered = await query(topology.directory,
+        "SELECT 1 FROM sqlite_schema WHERE name = '_laravel_d1_prepared'");
+    const manifests = registered.length ? await query(topology.directory,
+        'SELECT revision, owner, definition, ledger, layout FROM _laravel_d1_prepared') : [];
+    const expected = topology.prepared;
+    if (expected || manifests.length) {
+        const { definition, ledger } = plan.schema;
+        const revision = pendingRevision && manifests[0]?.revision === pendingRevision
+            ? pendingRevision : expected?.revision;
+        requireState(typeof revision === 'string' && /^[a-zA-Z0-9_]{32}$/.test(revision), 'Invalid prepared revision');
+        same(manifests, [{ revision, definition, ledger, owner: live.owner, layout: live.shards }],
+            'Prepared deployment changed');
+        if (revision !== pendingRevision) {
+            same(expected, { revision, definition, ledger, owner: live.owner }, 'Prepared configuration changed');
         }
-        same(issued.owner, live.owner, 'Prepared owner changed');
-        same(issued.definition, plan.schema.definition, 'Prepared definition changed');
-        same(issued.ledger, plan.schema.ledger, 'Prepared ledger changed');
     }
     return plan;
 }

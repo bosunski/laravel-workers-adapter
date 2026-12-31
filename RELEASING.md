@@ -7,7 +7,7 @@ the same exact framework Git revision as the adapter.
 ## Upgrade the framework pin
 
 1. Follow the [Workers fork upgrade process](https://github.com/bosunski/rust-framework/blob/workers/0.3/WORKERS.md). Create an annotated tag on the maintained fork branch, such as `workers-v0.3.0.1`.
-2. Open an adapter PR. Update the framework Git SHA in `Cargo.toml` and the Worker test fixtures. Set `package.metadata.workers.framework-tag` to the matching fork tag and regenerate `Cargo.lock`.
+2. Open an adapter PR. Update the framework Git SHA in `Cargo.toml`, `commands/Cargo.toml` and the Worker test fixtures. Set `package.metadata.workers.framework-tag` to the matching fork tag and regenerate `Cargo.lock`.
 3. Run the [candidate checks](#verify-the-candidate) and any targeted tests needed for the upgrade.
 4. Publish the fork release with its upstream revision and upgrade notes. Merge the adapter PR after the checks pass.
 
@@ -22,7 +22,8 @@ scripts/check-release.sh
 
 The check builds for Wasm and starts with empty local Workers storage. It covers
 Laravel HTTP routing, D1 rollback and migrations, Durable Object SQLite, and
-Workflows.
+Workflows. The D1 operator tests run real local Wrangler migrations and moves.
+Remote provisioning and HTTP calls use a stub.
 
 The logical D1 fixture also compares Laravel pagination on one database
 and 100 shards with 30,000 interleaved rows. It enforces separate budgets

@@ -299,6 +299,87 @@ change. Migration names cannot detect edits to an existing migration.
 See the [local workerd measurements](tests/fixtures/worker-d1/COMPARISON.md)
 for request costs and limits of the coordinated cutover tests.
 
+#### Manage logical D1 tables
+
+Use the app's native Laravel console and the same migration catalog as the
+Worker. First boot the ordinary Worker once on fresh databases, check that
+the named migrations succeeded and finish any totals installation. The
+commands expect top-level JSONC configuration with explicit, distinct
+database UUIDs for `DB`, the directory and all shards. Use dedicated shards
+with one application table, ordinary indexes, and no foreign keys, hidden
+columns or additional triggers. Use a single operator from one checkout.
+
+**Before changing anything**, stop the Worker, scheduled tasks, consumers
+and all other access. Back up the directory, every shard, configuration and
+code together. Keep them offline until verification and restart are complete.
+`--offline` acknowledges that you have done this. The command cannot stop
+traffic or coordinate other hosts.
+
+```sh
+cargo run -- workers:d1:upgrade
+cargo run -- workers:d1:prepare --offline
+cargo run -- workers:d1:expand --offline --shards=3
+cargo run -- workers:d1:upgrade
+cargo run -- workers:dev
+```
+
+- `upgrade` is a read-only compatibility check in this release. It verifies
+  both publications, physical identities, schema, migration names, counters,
+  routing and any active preparation. It never adopts a prototype or moves
+  data. Missing, unknown and conflicting layouts fail closed. Export older
+  experimental deployments using their original code, then import into a
+  fresh, verified v1 installation.
+- `prepare` is optional. It audits all shards and writes a new revision to
+  the directory and config. Run `workers:d1:prepare --offline --retire`
+  with the current release **before** changing the schema or catalog.
+  Restart in ordinary mode for migrations and prepare again afterwards.
+- `expand` adds exactly one binding, such as `DB_03`. Repeat with
+  `--shards=4`, then `--shards=5` as needed. The command runs the named,
+  schema-only migrations in private in-memory SQLite. Their resulting
+  table and index SQL must match the published shards exactly. It installs
+  that schema and the verified ledger on an empty destination. It fences
+  old writes, copies moving rows, checks typed row digests, removes verified
+  originals, rechecks both sides and publishes the next layout. Prepared
+  configurations receive a new revision. Shrinking is unsupported.
+
+These checks scan all data. Expansion makes multiple passes even if only
+a small share moves. Use UTF-8 text keys and SQLite integer, text, blob or
+NULL values. Encoded rows must be under 80,000 bytes including SQL syntax
+and hex encoding. Check [D1 limits](https://developers.cloudflare.com/d1/platform/limits/)
+and allow for query costs, maintenance time and space for both copies.
+
+**Local use.** The default is Wrangler's local state. Pass `--persist-to`
+with the same directory as `wrangler dev` for custom state. The first
+mutating command copies `wrangler.jsonc` to `wrangler.local.jsonc`. Further
+local commands and `workers:dev` use that copy. Deployment configuration
+stays separate. Keep the local file ignored and sync unrelated changes
+manually. With `--config custom.jsonc`, use the resulting
+`custom.local.jsonc` explicitly in Wrangler. To reset a disposable test,
+stop all processes and archive the local config **together with** the
+corresponding local persistence directory. Start with fresh local state.
+Never remove only the config or reset an interrupted operation.
+
+**Remote use.** Pass `--remote` to each D1 command and select the deployment
+config with `--config` if needed. Set its `account_id`, the matching
+`CLOUDFLARE_ACCOUNT_ID` and an appropriately scoped `CLOUDFLARE_API_TOKEN`
+in the environment. Avoid preview IDs and environment overrides. Expansion
+uses Wrangler to create a database and the D1 HTTP API for SQL. It changes
+the selected config on disk. Review the diff, run the remote compatibility
+check and deploy the matching Worker separately before resuming traffic.
+Remote transport is tested against a local stub. Rehearse on isolated
+databases before relying on it.
+
+**Recovery.** Keep traffic stopped. Preserve the private
+`.wrangler/laravel-d1.json` checkpoint beside the config, including after
+a lost response. Retry the same command from the same directory with the
+same options, code and config. The operator checks the original plan,
+recovers a newly created database by name and resumes the interrupted phase.
+Once active it never replays the copy. If the checkpoint is missing or the
+checks disagree, inspect the databases offline. To roll back, restore the
+entire coordinated backup and matching release, verify all records and
+account for any later writes before reopening. Reverting just the config
+or Worker cannot undo a cutover. No database is automatically dropped.
+
 ### Durable Objects with HTTP and RPC
 
 Enable `do-database`. First setup with this feature also adds

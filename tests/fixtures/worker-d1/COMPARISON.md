@@ -79,13 +79,25 @@ transferring and checking the published layout still scale with shard count.
 
 On 100 existing shards, ordinary provisioning used 513 calls, read 3,641
 rows and wrote zero. The guard and operator audit, including the check for
-an active move, added 527 calls, 99,531 reads and three writes. With totals,
+an active move, added 527 calls, 99,528 reads and three writes. With totals,
 installation used 813 calls, 38,343 reads and 600 writes. Its audit added
-727 calls, 43,667 reads and three writes.
+727 calls, 43,664 reads and three writes.
 
 Re-audit offline after any code, dependency, schema, binding or ledger change.
 Migration names cannot detect edits to an existing migration.
 Keep the same release throughout and retire old Workers before switching.
+
+## Public offline operator
+
+Run `cargo build --example operator` in this fixture, then
+`node operator.mjs "$(command -v wrangler)"`. The test uses persistent local
+D1 state and the [Laravel commands](../../../README.md#manage-logical-d1-tables).
+A prepared Worker restarted successfully after each move from two through
+five shards. In a separate run with 30,000 six-digit IDs on 100 shards,
+expanding to 101 moved 306 records. The command took 16–32 seconds in
+three local runs. That includes provisioning, verification and config updates,
+excludes the separate compatibility check and restart, and uses an ID-only
+schema. After restart the Worker returned all 30,000 IDs.
 
 ## Coordinated copy and cutover
 
@@ -107,16 +119,13 @@ The runs start with 30,000 records and no totals. During copy the test
 updates, deletes and creates moving IDs and compares a deep page. Another
 create and page arrive during cutover. Each completes in its original
 request. The final ordered report and all 30,001 records match single D1.
-The initial 100-shard audit and setup read 161,777 rows and wrote five.
+The initial 100-shard audit and setup read 161,771 rows and wrote five.
 These figures exclude serving traffic, seeding and independent assertions.
 
 **Request cost.** Each coordinated request reserves and releases a row
 in the directory, even for a read. A warm lookup on 100 shards went from
-11 to 13 calls, 71 to 75 rows read and zero to two written. A deep page
-during copy used 1,162 calls, read 118,901 rows and wrote two. In one local
-run both queued requests waited 68 polls at 100 ms intervals, over 6.8
-seconds. The create including the expanded cold boot used 596 calls and
-the page used 287. Which request pays for startup and how long each waits
+11 to 13 calls, 63 to 67 rows read and zero to two written. A deep page
+during copy used 1,162 calls, read 118,901 rows and wrote two. Startup and wait costs
 depend on scheduling. Polling stops at 150 attempts or a 15-second
 deadline. A timeout returns 503 before dispatch. No response or ambiguous
 write is replayed. A long pause or unavailable database can still fail a

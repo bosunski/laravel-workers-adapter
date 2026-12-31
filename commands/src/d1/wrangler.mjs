@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { append, audit, buckets, expandLayout, format, identifier, prepare, publication, requireState, same } from './operator.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { append, audit, buckets, expandLayout, format, identifier, prepare, publication, requireState, same } from './operator.mjs';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
@@ -19,13 +19,21 @@ function validateBindings(config, topology, remote) {
     const { directory, bindings, connection, table, key, totals } = topology;
     requireState(config.env === undefined && topology.routing === format, 'Use top-level buckets-v1 configuration');
     requireState(Array.isArray(bindings) && bindings.length >= 2 && bindings.length <= buckets, 'Invalid binding count');
+    requireState(connection !== 'd1', 'A logical table requires its own named connection');
     const names = ['DB', directory, ...bindings];
     requireState(new Set(names).size === names.length, 'Duplicate D1 bindings');
     for (const name of [...names, connection, table, key, ...(totals ? [totals.column] : [])]) {
         requireState(typeof name === 'string' && identifier.test(name), 'Invalid D1 identifier');
     }
+    if (totals) {
+        requireState(Number.isInteger(totals.minimum) && totals.column.toLowerCase() !== key.toLowerCase()
+            && [table, key, totals.column].every(name => name.length <= 64), 'Invalid totals configuration');
+    }
+
+    const { d1_databases: entries, ...other } = config;
     const databases = names.map(name => {
-        const matches = config.d1_databases.filter(item => item.binding === name);
+        requireState(!hasBinding(other, name) && !Object.hasOwn(config.vars, name), 'Conflicting Worker binding ' + name);
+        const matches = entries.filter(item => item.binding === name);
         const [item] = matches;
         requireState(matches.length === 1 && uuid.test(item.database_id) && !item.preview_database_id
             && (remote || !item.remote), 'Expected one explicit, non-preview D1 ID for ' + name);
@@ -123,7 +131,7 @@ function provision(context, plan, checkpoint) {
             plan.creating = true;
             checkpoint('create');
             cli(['create', name, '--binding', binding, '--update-config']);
-            const created = JSON.parse(readFileSync(path, 'utf8')).d1_databases;
+            const created = context.wrangler.experimental_readRawConfig({ config: path }).rawConfig.d1_databases;
             requireState(created.length === 1 && created[0].binding === binding, 'Unexpected Wrangler binding');
             database = { name: created[0].database_name, uuid: created[0].database_id };
         }
@@ -171,6 +179,39 @@ function activateConfig(context, plan, checkpoint) {
     }
 }
 
+function verifyPreparation(checked, plan) {
+    same(checked.original, plan.original, 'Layout changed during preparation');
+    same(checked.owner, plan.owner, 'Owner changed during preparation');
+    same(checked.schema, plan.schema, 'Schema changed during preparation');
+    same(checked.sources, plan.sources, 'Data changed during preparation');
+}
+
+// A crash can happen on either side of the final config rename. Verify
+// the actual layout and revision before installing or accepting that file.
+async function resumeConfig(context, databases, plan, routing, checkpoint) {
+    const { input, source } = context;
+    const activated = plan.result === hash(source);
+    const topology = structuredClone(input.topology);
+    if (!activated) {
+        same(plan.source, hash(source), 'Configuration differs from the D1 checkpoint');
+        if (plan.database) {
+            topology.bindings.push(plan.database.binding);
+            databases.push(plan.database);
+        }
+        topology.prepared = plan.prepared;
+    }
+    const checked = await withBindings(context, databases, query => audit(query, { ...input, topology }, routing));
+    same(checked.original, plan.expanded ?? plan.original, 'Unexpected D1 publication');
+    same(checked.owner, plan.owner, 'Unexpected D1 owner');
+    same(checked.schema, plan.schema, 'Unexpected D1 schema');
+    if (!activated) {
+        if (input.action === 'prepare') {
+            verifyPreparation(checked, plan);
+        }
+        activateConfig(context, plan, checkpoint);
+    }
+}
+
 export async function operate(context, routing) {
     const { input, config, source, state, persist } = context;
     const { action, topology, shards, remote } = input;
@@ -189,8 +230,8 @@ export async function operate(context, routing) {
     if (resuming) {
         plan = JSON.parse(readFileSync(journal, 'utf8'));
         same(plan.scope, scope, 'Resume the original D1 operation with the same code, config and options');
-        if (plan.phase === 'config' && plan.result === hash(source)) {
-            await withBindings(context, databases, query => audit(query, input, routing));
+        if (plan.phase === 'config') {
+            await resumeConfig(context, databases, plan, routing, checkpoint);
             rmSync(journal);
             return 'Verified completed D1 operation.';
         }
@@ -225,37 +266,32 @@ export async function operate(context, routing) {
     if (plan.phase === 'create') {
         provision(context, plan, checkpoint);
     }
-    if (plan.phase !== 'config') {
-        if (action === 'retire') {
-            await withBindings(context, databases, async query => {
-                const state = await publication(query, topology);
-                same(state, { history: plan.original, shards: plan.original, owner: plan.owner }, 'Layout changed before retirement');
-                await query(topology.directory, `DELETE FROM _laravel_d1_prepared
-                    WHERE revision = ? AND owner = ? AND layout = ?`, topology.prepared.revision, plan.owner, plan.original);
-                same(await query(topology.directory, 'SELECT revision FROM _laravel_d1_prepared'), [],
-                    'Another prepared revision is active');
-            });
-        } else if (action === 'prepare') {
-            await withBindings(context, databases, async query => {
-                if (resuming) {
-                    const checked = await audit(query, input, () => ({ owners: plan.owners, next: plan.next }), plan.revision);
-                    same(checked.original, plan.original, 'Layout changed during preparation');
-                    same(checked.owner, plan.owner, 'Owner changed during preparation');
-                    same(checked.schema, plan.schema, 'Schema changed during preparation');
-                    same(checked.sources, plan.sources, 'Data changed during preparation');
-                }
-                plan.prepared = await prepare(query, plan, plan.original);
-            });
-        } else {
-            await withBindings(context, [...databases, plan.database], async query => {
-                if (plan.phase === 'empty') {
-                    same(await query(plan.target.binding, `SELECT name FROM sqlite_schema WHERE name != '_cf_KV'
-                        AND name NOT GLOB 'sqlite_*'`), [], 'Expected an empty destination');
-                    checkpoint('provision');
-                }
-                await expandLayout(query, input, plan, checkpoint);
-            });
-        }
+    if (action === 'retire') {
+        await withBindings(context, databases, async query => {
+            const state = await publication(query, topology);
+            same(state, { history: plan.original, shards: plan.original, owner: plan.owner }, 'Layout changed before retirement');
+            await query(topology.directory, `DELETE FROM _laravel_d1_prepared
+                WHERE revision = ? AND owner = ? AND layout = ?`, topology.prepared.revision, plan.owner, plan.original);
+            same(await query(topology.directory, 'SELECT revision FROM _laravel_d1_prepared'), [],
+                'Another prepared revision is active');
+        });
+    } else if (action === 'prepare') {
+        await withBindings(context, databases, async query => {
+            if (resuming) {
+                const checked = await audit(query, input, () => ({ owners: plan.owners, next: plan.next }), plan.revision);
+                verifyPreparation(checked, plan);
+            }
+            plan.prepared = await prepare(query, plan, plan.original);
+        });
+    } else {
+        await withBindings(context, [...databases, plan.database], async query => {
+            if (plan.phase === 'empty') {
+                same(await query(plan.target.binding, `SELECT name FROM sqlite_schema WHERE name != '_cf_KV'
+                    AND name NOT GLOB 'sqlite_*'`), [], 'Expected an empty destination');
+                checkpoint('provision');
+            }
+            await expandLayout(query, input, plan, checkpoint);
+        });
     }
     activateConfig(context, plan, checkpoint);
     rmSync(journal);
@@ -266,7 +302,7 @@ export async function operate(context, routing) {
         return `Prepared ${plan.count} shards. Restart with the updated Wrangler config before serving.`;
     }
     const moved = plan.sources.reduce((total, row) => total + row.moving.count, 0);
-    return `Expanded ${format} to ${shards} shards. Moved ${moved} rows. Restart with the updated Wrangler config before serving.`;
+    return `Expanded ${format} to ${shards} shards. Moved ${moved} ${moved === 1 ? 'row' : 'rows'}. Restart with the updated Wrangler config before serving.`;
 }
 
 async function main() {

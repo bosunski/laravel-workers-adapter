@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
-import { readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import {
     enableCoordinated, planCoordinated, prepareDeployment, resumeCoordinated,
     retireCoordinated, retirePrepared,
 } from './buckets.mjs';
+import { operate } from '../../../commands/src/d1/wrangler.mjs';
 import { append, audit, expandLayout } from '../../../commands/src/d1/operator.mjs';
 import { compareCoordinated, comparePrepared, compareTotals } from './comparison.mjs';
 
-const { createTestHarness } = createRequire(realpathSync(process.argv[2]))('wrangler');
+const wrangler = createRequire(realpathSync(process.argv[2]))('wrangler');
+const { createTestHarness } = wrangler;
 const origin = 'https://shards.example';
 const initial = JSON.parse(readFileSync('wrangler.jsonc', 'utf8'));
 initial.vars.D1_TABLE_SHARDS = {
@@ -1625,10 +1629,10 @@ function moveAccess(env) {
 
 // The original two-shard fixture predates the native command. Keep its
 // first expansion as an independent compatibility vector.
-async function planMove(query, destination) {
+async function planMove(query, destination, topology = initial.vars.D1_TABLE_SHARDS, totals) {
     const ledger = await query('DB_01', 'SELECT migration FROM migrations ORDER BY migration');
     const input = {
-        topology: initial.vars.D1_TABLE_SHARDS,
+        topology, totals,
         names: ledger.map(row => row.migration),
     };
     const owners = Array.from({ length: 16384 }, (_, bucket) => bucket % 2);
@@ -1680,6 +1684,122 @@ function loseAcknowledgement(access, stage) {
         },
     };
 }
+
+function remoteFixture(t, access, plan, action) {
+    const state = mkdtempSync(join(tmpdir(), 'd1-stub-'));
+    t.after(() => rmSync(state, { recursive: true, force: true }));
+    const config = structuredClone(initial);
+    config.vars.D1_TABLE_SHARDS = plan.input.topology;
+    config.account_id = 'a'.repeat(32);
+    const path = join(state, 'wrangler.jsonc');
+    const source = JSON.stringify(config);
+    writeFileSync(path, source);
+    const input = {
+        ...plan.input, action, config: path, remote: true, shards: null,
+        schema: [plan.schema.definition],
+    };
+    const context = {
+        state, source, input, config, wrangler, persist: state,
+        executable: resolve('wrangler-stub.mjs'),
+    };
+    const previous = process.env;
+    process.env = { ...previous, CLOUDFLARE_ACCOUNT_ID: config.account_id, CLOUDFLARE_API_TOKEN: 'fixture' };
+    t.after(() => { process.env = previous; });
+
+    const bindings = new Map(expanded.d1_databases.filter(db => db.binding !== 'ALIAS').map(db => [
+        'https://api.cloudflare.com/client/v4/accounts/' + config.account_id + '/d1/database/' + db.database_id + '/query',
+        db.binding,
+    ]));
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        const binding = bindings.get(url);
+        assert.ok(binding, 'Unexpected D1 URL');
+        assert.equal(options.method, 'POST');
+        assert.equal(options.redirect, 'error');
+        assert.equal(options.headers.authorization, 'Bearer fixture');
+        const { sql, params } = JSON.parse(options.body);
+        assert.ok(params.every(value => typeof value === 'string'));
+        const results = await access.query(binding, sql, ...params);
+        return Response.json({ success: true, errors: [], result: [{ success: true, results }] });
+    });
+    const run = () => operate(context, () => ({ owners: plan.owners, next: plan.next }));
+    return { context, run, path, state };
+}
+
+async function assertRemoteMove({ run, path, state }, env) {
+    assert.match(await run(), /Moved 2 rows/);
+    const document = wrangler.experimental_readRawConfig({ config: path }).rawConfig;
+    const created = JSON.parse(readFileSync(join(state, 'laravel-d1-create.json.created')));
+    assert.deepEqual(document.d1_databases.at(-1),
+        { binding: 'DB_03', database_id: created.uuid, database_name: created.name });
+    assert.deepEqual(document.vars.D1_TABLE_SHARDS.bindings, ['DB_01', 'DB_02', 'DB_03']);
+    assert.deepEqual(await ids(env.DB_03), [['A'], ['retry']]);
+    assert.equal(existsSync(join(state, 'laravel-d1.json')), false);
+}
+
+test('remote D1 transport creates a destination through the Wrangler CLI contract', async t => {
+    const { access, env, plan } = await moveFixture(t);
+    const transport = remoteFixture(t, access, plan, 'expand');
+    transport.context.input.shards = 3;
+
+    await assertRemoteMove(transport, env);
+});
+
+test('remote D1 transport recovers a lost creation acknowledgement by database name', async t => {
+    const { access, env, plan } = await moveFixture(t);
+    const transport = remoteFixture(t, access, plan, 'expand');
+    transport.context.input.shards = 3;
+    writeFileSync(join(transport.state, 'laravel-d1-create.json.interrupt'), '');
+
+    await assert.rejects(transport.run(), /Command failed/);
+    assert.equal(readFileSync(transport.path, 'utf8'), transport.context.source);
+    assert.deepEqual(await ids(env.DB_01), [['A'], ['a']]);
+
+    await assertRemoteMove(transport, env);
+});
+
+for (const [label, sql, failure] of [
+    ['schema', 'ALTER TABLE incidents ADD COLUMN added TEXT', /compiled migrations/],
+    ['ledger', 'UPDATE migrations SET batch = batch + 1', /migration ledger/],
+    ['data', "DELETE FROM incidents WHERE id = 'a'", /Data changed/],
+]) {
+    test('prepared revision recovery rechecks ' + label + ' after a lost directory acknowledgement', async t => {
+        const { access, plan } = await moveFixture(t);
+        const interrupted = loseAcknowledgement(access, 'INSERT INTO _laravel_d1_prepared');
+        const { context, run, path } = remoteFixture(t, interrupted, plan, 'prepare');
+        await assert.rejects(run(), /Lost statement acknowledgement/);
+        const before = await access.query('DIRECTORY', 'SELECT revision FROM _laravel_d1_prepared');
+        assert.match(before[0].revision, /^r[a-f0-9]{31}$/);
+        await access.query('DB_01', sql);
+
+        await assert.rejects(run(), failure);
+        assert.equal(readFileSync(path, 'utf8'), context.source);
+        assert.deepEqual(await access.query('DIRECTORY', 'SELECT revision FROM _laravel_d1_prepared'), before);
+    });
+}
+
+test('prepared revision recovery reuses the acknowledged directory revision', async t => {
+    const { access, plan } = await moveFixture(t);
+    const interrupted = loseAcknowledgement(access, 'INSERT INTO _laravel_d1_prepared');
+    const { run, path } = remoteFixture(t, interrupted, plan, 'prepare');
+    await assert.rejects(run(), /Lost statement acknowledgement/);
+    const [issued] = await access.query('DIRECTORY', 'SELECT revision FROM _laravel_d1_prepared');
+    interrupted.query = access.query;
+
+    assert.match(await run(), /Prepared 2 shards/);
+    const document = wrangler.experimental_readRawConfig({ config: path }).rawConfig;
+    assert.equal(document.vars.D1_TABLE_SHARDS.prepared.revision, issued.revision);
+});
+
+test('an existing non-D1 binding blocks expansion before provisioning', async t => {
+    const { access, plan } = await moveFixture(t);
+    const { context, run, state } = remoteFixture(t, access, plan, 'expand');
+    context.input.shards = 3;
+    context.config.durable_objects = { bindings: [{ name: 'DB_03', class_name: 'Other' }] };
+
+    await assert.rejects(run(), /already exists/);
+    assert.equal(existsSync(join(state, 'laravel-d1-create.json.created')), false);
+    assert.equal(existsSync(join(state, 'laravel-d1.json')), false);
+});
 
 test('bucket expansion fences the warm old Worker and resumes a lost copy acknowledgement', async t => {
     const { app, env, access, plan } = await moveFixture(t);
@@ -1780,7 +1900,7 @@ for (const [label, binding, sql, failure] of [
     ['lost retained row', 'DB_02', "DELETE FROM incidents WHERE id = 'incident-41'", /Source changed/],
     ['obsolete source row', 'DB_01', "INSERT INTO incidents (id) VALUES ('A')", /obsolete source/],
 ]) {
-    test('resuming a published but fenced layout rejects a ' + label, async t => {
+    test('resuming a published but fenced layout rejects ' + label, async t => {
         const { app, env, access, plan } = await moveFixture(t);
         const lost = loseAcknowledgement(access, 'UPDATE _laravel_d1_table_topologies');
         await assert.rejects(resumeMove(lost, plan), /Lost statement acknowledgement/);
@@ -1900,8 +2020,7 @@ function withTotals(config, install = false) {
     return next;
 }
 
-async function totalsFixture(t) {
-    const config = structuredClone(initial);
+async function totalsFixture(t, config = structuredClone(initial)) {
     const app = await start(t, config);
     assert.deepEqual(await allIncidents(app), []);
     const env = await app.env();
@@ -1918,6 +2037,41 @@ async function totalsFixture(t) {
     assert.equal((await reportResponse(app, 'page-20')).total, 1);
     return { app, env: await app.env() };
 }
+
+async function totalsMove(t) {
+    const config = structuredClone(initial);
+    config.d1_databases = expanded.d1_databases;
+    const { app, env } = await totalsFixture(t, config);
+    const access = moveAccess(env);
+    const definitions = await access.query('DB_01', `SELECT sql FROM sqlite_schema
+        WHERE type = 'trigger' OR name = '_laravel_d1_totals'`);
+    const plan = await planMove(access.query, 'DB_03', withTotals(initial).vars.D1_TABLE_SHARDS,
+        definitions.map(row => row.sql));
+    return { access, app, env, plan };
+}
+
+test('bucket expansion installs transactional totals before copying rows', async t => {
+    const { access, app, env, plan } = await totalsMove(t);
+
+    await resumeMove(access, plan);
+    assert.deepEqual(await env.DB_03.prepare('SELECT total, matched FROM _laravel_d1_totals').raw(), [[1, 0]]);
+    await app.update(withTotals(expanded));
+    assert.deepEqual(await reportResponse(app, 'counts'), [2, 1, 0, 0]);
+
+    assert.equal((await app.post('/api/reports/update-selected/retry')).status, 200);
+    assert.equal((await reportResponse(app, 'page-20')).total, 2);
+});
+
+test('prepared revision recovery rechecks transactional totals', async t => {
+    const { access, plan } = await totalsMove(t);
+    const interrupted = loseAcknowledgement(access, 'INSERT INTO _laravel_d1_prepared');
+    const { context, run, path } = remoteFixture(t, interrupted, plan, 'prepare');
+    await assert.rejects(run(), /Lost statement acknowledgement/);
+    await access.query('DB_01', 'UPDATE _laravel_d1_totals SET total = 2');
+
+    await assert.rejects(run(), /Incorrect transactional totals/);
+    assert.equal(readFileSync(path, 'utf8'), context.source);
+});
 
 test('bucket totals preserve Laravel affected rows and account for threshold crossings', async t => {
     const { app, env } = await totalsFixture(t);

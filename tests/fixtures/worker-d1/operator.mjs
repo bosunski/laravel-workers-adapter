@@ -137,3 +137,32 @@ test('the public operator verifies 30,000 records on 100 shards and expands to 1
     const moved = await app.fetch('/api/incidents/' + moving);
     assert.deepEqual(await moved.json(), { id: moving });
 });
+
+test('upgrade refuses a future persisted format without rewriting either publication', async t => {
+    const { worker, command, config, persistTo, local } = fixture(t);
+    await t.test('initialize the original layout', async t => {
+        const app = await worker(t);
+        const first = await app.fetch('/api/incidents/A', { method: 'POST' });
+        assert.equal(first.status, 200);
+    });
+
+    const persist = { path: join(persistTo, 'v3') };
+    await t.test('simulate a newer format', async t => {
+        const proxy = await wrangler.getPlatformProxy({ configPath: config, persist });
+        t.after(() => proxy.dispose());
+        const { DB_01, DIRECTORY } = proxy.env;
+        await DIRECTORY.prepare("UPDATE _laravel_d1_table_topologies SET shards = json_set(shards, '$.format', 'buckets-v2')").run();
+        await DB_01.prepare("UPDATE _laravel_d1_layout SET layout = json_set(layout, '$.format', 'buckets-v2')").run();
+    });
+
+    await assert.rejects(command('workers:d1:upgrade'), /Unsupported D1 storage format/);
+    assert.equal(existsSync(local), false);
+
+    const proxy = await wrangler.getPlatformProxy({ configPath: config, persist });
+    t.after(() => proxy.dispose());
+    const { DB_01, DIRECTORY } = proxy.env;
+    const layout = await DB_01.prepare('SELECT layout FROM _laravel_d1_layout').first('layout');
+    assert.equal(JSON.parse(layout).format, 'buckets-v2');
+    assert.equal(await DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards'), layout);
+    assert.deepEqual(await DB_01.prepare('SELECT id FROM incidents').raw(), [['A']]);
+});
