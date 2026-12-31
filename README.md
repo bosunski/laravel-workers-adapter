@@ -265,6 +265,13 @@ observe different data, including the count and page reads in `paginate()`.
 Keep schema changes separate from writes. Scans and writes require
 the complete published layout, even when a point lookup can still succeed.
 
+#### Verifying logical D1 placements
+
+Use [the placement maintenance guide](scripts/d1/README.md) to check existing
+rows, backfill the directory and establish an independent copy of each
+placement on the first shard. This offline operation requires a complete
+published layout and drained writers. It works with the same model APIs.
+
 ### Durable Objects with HTTP and RPC
 
 Enable `do-database`. First setup with this feature also adds

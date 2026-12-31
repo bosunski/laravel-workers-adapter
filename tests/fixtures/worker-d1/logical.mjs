@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
-import { readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { mkdtempSync, rmSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
+import { localQueries, remoteQueries } from '../../../scripts/d1-placements.mjs';
+import { maintain } from '../../../scripts/d1/placements.mjs';
 
-const { createTestHarness } = createRequire(realpathSync(process.argv[2]))('wrangler');
+const { createTestHarness, getPlatformProxy } = createRequire(realpathSync(process.argv[2]))('wrangler');
 const origin = 'https://shards.example';
 const initial = JSON.parse(readFileSync('wrangler.jsonc', 'utf8'));
 initial.vars.D1_TABLE_SHARDS = {
@@ -1850,4 +1856,226 @@ test('warm starter migrates a replacement default database before serving it', a
     const env = await app.env();
     assert.deepEqual(await env.DB_03.prepare('SELECT count(*) FROM migrations').raw(), [[1]]);
     assert.equal((await app.get('/api/labels')).status, 200);
+});
+
+async function verificationFixture(t) {
+    const app = await start(t);
+    assert.deepEqual(await allIncidents(app), []);
+    const env = await app.env();
+    const query = localQueries(env);
+    const run = (action, steps) => maintain(query, env.D1_TABLE_SHARDS, action, steps);
+    return { app, env, query, run };
+}
+
+test('verification repairs missing placements and keeps both records across retries', async t => {
+    const { app, env, query, run } = await verificationFixture(t);
+    await query('DB_02', "INSERT INTO incidents VALUES ('legacy')");
+    assert.deepEqual(await run('status'), { phase: 'unverified' });
+
+    const started = await run('verify', 2);
+    assert.equal(started.phase, 'scan');
+    assert.equal((await app.insert('blocked')).status, 500);
+    assert.deepEqual(await run('status'), started);
+
+    const finished = await run('verify');
+    assert.equal(finished.phase, 'ready');
+    assert.equal(finished.generation, started.generation);
+    assert.deepEqual(await run('verify'), finished);
+    assert.deepEqual(await (await app.find('legacy')).json(), { id: 'legacy' });
+    assert.equal((await app.insert('new')).status, 200);
+
+    const mappings = await env.DIRECTORY.prepare('SELECT record_key, binding FROM _laravel_d1_record_placements ORDER BY 1').raw();
+    assert.equal(mappings.length, 2);
+    assert.deepEqual(mappings[0], ['legacy', 'DB_02']);
+    assert.deepEqual(await env.DB_01.prepare('SELECT record_key, binding FROM _laravel_d1_witnesses ORDER BY 1').raw(), mappings);
+});
+
+test('verification cannot publish after restoring a partially staged first shard', async t => {
+    const { app, query, run } = await verificationFixture(t);
+    await query('DB_01', "INSERT INTO incidents VALUES ('legacy')");
+    await run('verify', 2);
+
+    await query('DB_01', 'DELETE FROM _laravel_d1_witnesses');
+    await assert.rejects(run('verify'), /Physical key missing/);
+
+    assert.equal((await run('status')).phase, 'audit');
+    assert.equal((await app.insert('legacy')).status, 500);
+});
+
+test('verification rejects duplicate physical IDs before copying any placement', async t => {
+    const { query, run } = await verificationFixture(t);
+    for (const binding of ['DB_01', 'DB_02']) {
+        await query(binding, "INSERT INTO incidents VALUES ('duplicate')");
+    }
+
+    await assert.rejects(run('verify'), /Duplicate key/);
+    assert.deepEqual(await query('DIRECTORY', 'SELECT * FROM _laravel_d1_record_placements'), []);
+    assert.equal((await run('status')).phase, 'scan');
+});
+
+test('verification validates the last database before writing metadata', async t => {
+    const { query, run } = await verificationFixture(t);
+    await query('DB_02', "UPDATE _laravel_d1_identity SET identity = 'other'");
+
+    await assert.rejects(run('verify'), /Invalid shard identity/);
+    assert.deepEqual(await query('DB_01', "SELECT name FROM sqlite_schema WHERE name = '_laravel_d1_witnesses'"), []);
+    assert.deepEqual(await query('DIRECTORY', 'SELECT * FROM _laravel_d1_verification'), []);
+});
+
+test('verification CLI resumes outside the checkout with an exact binary key cursor', async t => {
+    const { query } = await verificationFixture(t);
+    const cwd = mkdtempSync(join(tmpdir(), 'd1-verify-'));
+    t.after(() => rmSync(cwd, { force: true, recursive: true }));
+    const configPath = join(cwd, 'local.json');
+    const config = structuredClone(initial);
+    delete config.main;
+    writeFileSync(configPath, JSON.stringify(config));
+    const path = join(cwd, 'state');
+    const proxy = await getPlatformProxy({ configPath, persist: { path }, remoteBindings: false });
+    t.after(() => proxy.dispose());
+    const seed = localQueries(proxy.env);
+    for (const binding of ['DB_01', 'DB_02', 'DIRECTORY']) {
+        const tables = await query(binding, "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND (name GLOB '_laravel_d1_*' OR name = 'incidents')");
+        for (const { name, sql } of tables) {
+            await seed(binding, sql);
+            for (const row of await query(binding, `SELECT * FROM "${name}"`)) {
+                const values = Object.values(row);
+                await seed(binding, `INSERT INTO "${name}" VALUES (${values.map(() => '?')})`, ...values);
+            }
+        }
+    }
+
+    await seed('DB_01', `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 1021)
+        INSERT INTO incidents SELECT printf('%04d', n) FROM seq`);
+    await seed('DB_01', 'INSERT INTO incidents VALUES (?), (?), (?), (?), (?)', '', '  \t', 'a\0b', 'a\0c', '漁\n" ');
+    const args = [resolve('../../../scripts/d1-placements.mjs'), '--config', configPath,
+        '--local', '--wrangler', realpathSync(process.argv[2]), '--persist-to', path];
+    async function cli(...options) {
+        const result = await promisify(execFile)(process.execPath, [...args, ...options], { cwd });
+        return JSON.parse(result.stdout.trim().split('\n').at(-1));
+    }
+
+    const started = await cli('verify', '--steps', '2');
+    assert.equal(started.phase, 'scan');
+    assert.deepEqual(await cli('status'), started);
+    assert.deepEqual(await seed('DIRECTORY', 'SELECT cursor FROM _laravel_d1_verification'), [{ cursor: '610062' }]);
+
+    const finished = await cli('verify');
+    assert.equal(finished.phase, 'ready');
+    assert.equal(finished.generation, started.generation);
+    assert.deepEqual(await seed('DIRECTORY', 'SELECT hex(record_key) AS key FROM _laravel_d1_record_placements ORDER BY key'),
+        await seed('DB_01', 'SELECT hex(id) AS key FROM incidents ORDER BY key'));
+});
+
+function remoteFixture() {
+    const config = structuredClone(initial);
+    config.account_id = 'a'.repeat(32);
+    config.d1_databases = config.d1_databases.filter(item => item.binding !== 'ALIAS');
+    for (const binding of config.d1_databases) {
+        binding.remote = true;
+    }
+    const query = remoteQueries(config, config.account_id, 'offline-test');
+    return { config, query };
+}
+
+test('remote verification retries a lost acknowledgement with the same generation', async t => {
+    const { query: local } = await verificationFixture(t);
+    const { config, query } = remoteFixture();
+    const topology = config.vars.D1_TABLE_SHARDS;
+    const bindings = new Map(config.d1_databases.map(row => [row.database_id, row.binding]));
+    await local('DB_01', 'INSERT INTO incidents VALUES (?)', 'a\0b');
+    let interrupt = true;
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        const id = new URL(url).pathname.split('/').at(-2);
+        const binding = bindings.get(id);
+        assert.equal(url, `https://api.cloudflare.com/client/v4/accounts/${config.account_id}/d1/database/${id}/query`);
+        assert.equal(options.headers.authorization, 'Bearer offline-test');
+        assert.equal(options.redirect, 'error');
+        assert.equal(options.method, 'POST');
+        assert.ok([topology.directory, ...topology.bindings].includes(binding));
+        const { sql, params } = JSON.parse(options.body);
+        assert.ok(params.every(value => typeof value === 'string'));
+        const results = await local(binding, sql, ...params);
+        if (sql.includes('INSERT INTO _laravel_d1_witnesses')) {
+            requests.push(params);
+            if (interrupt) {
+                interrupt = false;
+                return new Response(null, { status: 429, headers: { 'Retry-After': '37' } });
+            }
+        }
+        return Response.json({ success: true, errors: [], result: [{ success: true, results }] });
+    });
+
+    await assert.rejects(maintain(query, topology, 'verify'), /Wait 37 seconds/);
+    const partial = await maintain(query, topology, 'status');
+    assert.equal(partial.phase, 'scan');
+    const finished = await maintain(query, topology, 'verify');
+
+    assert.equal(finished.phase, 'ready');
+    assert.equal(finished.generation, partial.generation);
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[0], requests[1]);
+    assert.deepEqual(await local('DIRECTORY', 'SELECT hex(record_key) AS key FROM _laravel_d1_record_placements'),
+        [{ key: '610062' }]);
+});
+
+for (const [label, body, message] of [
+    ['account failure', { success: false, errors: [], result: [] }, /API rejected/],
+    ['API errors', { success: true, errors: [{}], result: [{ success: true, results: [] }] }, /API rejected/],
+    ['statement failure', { success: true, errors: [], result: [{ success: false, results: [] }] }, /statement failed/],
+]) {
+    test('remote verification rejects ' + label, async t => {
+        const { config, query } = remoteFixture();
+        const mock = t.mock.method(globalThis, 'fetch', async () => Response.json(body));
+
+        await assert.rejects(maintain(query, config.vars.D1_TABLE_SHARDS, 'verify'), message);
+        assert.equal(mock.mock.callCount(), 1);
+    });
+}
+
+test('100-shard verification fills 30000 placements within a bounded API budget', { timeout: 90000 }, async t => {
+    const { sharded } = await hundredShards(t);
+    const env = await sharded.env();
+    const query = localQueries(env);
+    let calls = 0;
+    const measured = (...args) => {
+        calls++;
+        return query(...args);
+    };
+
+    const result = await maintain(measured, env.D1_TABLE_SHARDS, 'verify');
+
+    assert.equal(result.phase, 'ready');
+    t.diagnostic('verification used ' + calls + ' queries');
+    assert.ok(calls <= 1150, 'verification used ' + calls + ' queries');
+    assert.deepEqual(await query('DIRECTORY', 'SELECT count(*) AS total FROM _laravel_d1_record_placements'), [{ total: 30000 }]);
+    assert.deepEqual(await query('DB_01', 'SELECT count(*) AS total FROM _laravel_d1_witnesses'), [{ total: 30000 }]);
+});
+
+test('verification preflight reports unsupported key sizes without blocking legacy writes', async t => {
+    const { app, query, run } = await verificationFixture(t);
+    assert.equal((await run('preflight')).phase, 'compatible');
+    await query('DB_02', 'INSERT INTO incidents VALUES (?)', 'x'.repeat(131073));
+
+    await assert.rejects(run('preflight'), /128 KiB/);
+
+    assert.equal((await run('status')).phase, 'unverified');
+    assert.equal((await app.insert('still-open')).status, 200);
+});
+
+test('verified creates enforce the maintenance key size before reserving an ID', async t => {
+    const { app, query, run } = await verificationFixture(t);
+    await run('verify');
+    const insert = key => app.post('/api/incidents', {
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(key),
+    });
+
+    assert.equal((await insert('é'.repeat(65536))).status, 200);
+    assert.equal((await insert('é'.repeat(65536) + 'x')).status, 500);
+
+    assert.deepEqual(await query('DIRECTORY', 'SELECT length(CAST(record_key AS BLOB)) AS bytes FROM _laravel_d1_record_placements'),
+        [{ bytes: 131072 }]);
+    assert.equal((await run('preflight')).phase, 'compatible');
 });

@@ -166,6 +166,13 @@ impl Directory {
         self.database
             .batch(vec![
                 self.database.prepare(
+                    "CREATE TABLE IF NOT EXISTS _laravel_d1_verification (
+                        connection TEXT PRIMARY KEY NOT NULL, generation TEXT NOT NULL, layout TEXT NOT NULL,
+                        owner TEXT NOT NULL, definition TEXT NOT NULL, phase TEXT NOT NULL, shard INTEGER NOT NULL,
+                        cursor TEXT, revision INTEGER NOT NULL
+                    )",
+                ),
+                self.database.prepare(
                     "CREATE TABLE IF NOT EXISTS _laravel_d1_table_topologies (
                         connection TEXT PRIMARY KEY NOT NULL,
                         table_name TEXT NOT NULL,
@@ -337,5 +344,124 @@ impl Directory {
                 Error::RustError("The reserved D1 record placement disappeared".into())
             }),
         }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Verification {
+    generation: String,
+    layout: String,
+    pub(super) owner: String,
+    pub(super) definition: String,
+    phase: String,
+}
+
+fn needs_verification() -> Error {
+    Error::RustError("D1 placements require offline verification".into())
+}
+
+impl Directory {
+    pub(super) async fn verification(
+        &self,
+        first: &D1Database,
+    ) -> worker::Result<Option<Verification>> {
+        let state = self
+            .database
+            .prepare(
+                "SELECT generation, layout, owner, definition, phase FROM _laravel_d1_verification
+                 WHERE connection = ?1",
+            )
+            .bind(&[self.connection.as_str().into()])?
+            .first::<Verification>(None)
+            .await?;
+        let Some(state) = state else {
+            // A directory restored to before verification must not silently
+            // resume legacy writes against a sealed first shard.
+            let sealed = first
+                .prepare("SELECT 1 AS sealed FROM sqlite_schema WHERE name = '_laravel_d1_placement_seal'")
+                .first::<u32>(Some("sealed"))
+                .await?;
+            if sealed.is_some() {
+                return Err(needs_verification());
+            }
+            return Ok(None);
+        };
+        if state.phase != "ready" {
+            return Err(needs_verification());
+        }
+        let ready = first
+            .prepare(
+                "SELECT 1 AS ready FROM _laravel_d1_placement_seal AS seal
+                 JOIN _laravel_d1_layout AS history USING (singleton)
+                 WHERE singleton = 1 AND seal.ready = 1 AND seal.generation = ?1
+                   AND seal.layout = ?2 AND history.layout = seal.layout AND seal.checkpoint = seal.generation",
+            )
+            .bind(&[
+                state.generation.as_str().into(),
+                state.layout.as_str().into(),
+            ])?
+            .first::<u32>(Some("ready"))
+            .await?;
+        ready.ok_or_else(needs_verification)?;
+        Ok(Some(state))
+    }
+
+    pub(super) async fn claim(
+        &self,
+        first: &D1Database,
+        state: &Verification,
+        key: &str,
+        proposed: &str,
+    ) -> worker::Result<String> {
+        // Never recreate a lost placement from the current hash. The witness
+        // survives an independent rollback of the directory, even within an epoch.
+        let witness = first
+            .prepare("SELECT binding FROM _laravel_d1_witnesses WHERE record_key = ?1")
+            .bind(&[key.into()])?
+            .first::<String>(Some("binding"))
+            .await?;
+        let binding = witness.as_deref().unwrap_or(proposed);
+        let claimed = self
+            .database
+            .prepare(
+                "INSERT INTO _laravel_d1_record_placements (connection, record_key, binding)
+                 SELECT v.connection, ?2, ?3 FROM _laravel_d1_verification AS v
+                 JOIN _laravel_d1_table_topologies AS t USING (connection)
+                 WHERE v.connection = ?1 AND v.generation = ?4 AND v.phase = 'ready'
+                   AND v.layout = t.shards AND (?5 OR EXISTS (
+                       SELECT 1 FROM _laravel_d1_record_placements
+                       WHERE connection = ?1 AND record_key = ?2 AND binding = ?3))
+                 ON CONFLICT(connection, record_key) DO UPDATE SET binding = excluded.binding
+                 WHERE binding = excluded.binding RETURNING binding",
+            )
+            .bind(&[
+                self.connection.as_str().into(),
+                key.into(),
+                binding.into(),
+                state.generation.as_str().into(),
+                i32::from(witness.is_none()).into(),
+            ])?
+            .first::<String>(Some("binding"))
+            .await?
+            .ok_or_else(needs_verification)?;
+
+        // Retries can finish a directory-only reservation. The physical insert
+        // cannot run until both stores agree on the key and generation.
+        first.prepare(
+            "INSERT INTO _laravel_d1_witnesses (record_key, binding, generation)
+             SELECT ?1, ?2, generation FROM _laravel_d1_placement_seal
+             WHERE singleton = 1 AND generation = ?3 AND ready = 1
+             ON CONFLICT(record_key) DO UPDATE SET binding = excluded.binding
+             WHERE binding = excluded.binding AND generation = excluded.generation RETURNING binding"
+        )
+        .bind(&[
+            key.into(),
+            claimed.as_str().into(),
+            state.generation.as_str().into(),
+        ])?
+        .first::<String>(Some("binding"))
+        .await?
+        .ok_or_else(needs_verification)?;
+        Ok(claimed)
     }
 }

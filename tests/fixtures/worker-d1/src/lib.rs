@@ -113,6 +113,10 @@ async fn store_incident(Path(id): Path<String>) -> laravel::Result<Json<Incident
     Ok(Json(create!(Incident { id }).await?))
 }
 
+async fn store_body_id(Json(id): Json<String>) -> laravel::Result<Json<Incident>> {
+    Ok(Json(create!(Incident { id }).await?))
+}
+
 async fn show_incident(Path(id): Path<String>) -> laravel::Result<Json<Option<Incident>>> {
     Ok(Json(Incident::find(id).await?))
 }
@@ -410,6 +414,7 @@ fn configure() -> ApplicationBuilder {
                 router.get("/labels", labels);
                 router.post("/duplicate-columns", duplicate_columns);
                 router.get("/incidents", list_incidents);
+                router.post("/incidents", store_body_id);
                 router.get("/incident-details", list_details);
                 router.get("/reports/filtered", filtered_reports);
                 router.get("/reports/selected", selected_reports);

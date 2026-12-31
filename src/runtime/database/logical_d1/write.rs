@@ -15,6 +15,20 @@ impl LogicalTable {
             .await
             .map_err(binding_error)?;
 
+        let verification = self
+            .directory
+            .verification(first.query.database())
+            .await
+            .map_err(binding_error)?;
+        if let Some(state) = &verification {
+            if state.owner != owner {
+                return Err(binding_error("D1 verification owner changed"));
+            }
+            if key.len() > 128 * 1024 {
+                return Err(binding_error("Verified D1 keys cannot exceed 128 KiB"));
+            }
+        }
+
         // Placements can outlive a delete or be lost on restore. Check every
         // physical key before claiming an ID, even outside its hash history.
         for shard in &self.shards {
@@ -31,16 +45,25 @@ impl LogicalTable {
         // A retained placement wins over the current hash. Concurrent inserts
         // converge on this reservation and the local primary key decides the winner.
         let target = &self.shards[stable_hash(key) % self.shards.len()];
-        let binding = self
-            .directory
-            .reserve(key, &target.identity.binding)
-            .await
-            .map_err(binding_error)?;
+        let binding = match &verification {
+            Some(state) => {
+                self.directory
+                    .claim(first.query.database(), state, key, &target.identity.binding)
+                    .await
+            }
+            None => self.directory.reserve(key, &target.identity.binding).await,
+        }
+        .map_err(binding_error)?;
         let shard = self.binding(&binding)?;
-        verified_owner(shard.query.database(), &shard.identity).await?;
-        validated_schema(shard.query.database(), &self.topology)
+        if verified_owner(shard.query.database(), &shard.identity).await? != owner {
+            return Err(binding_error("D1 shard owner changed"));
+        }
+        let schema = validated_schema(shard.query.database(), &self.topology)
             .await
             .map_err(binding_error)?;
+        if verification.is_some_and(|state| state.definition != schema) {
+            return Err(binding_error("D1 verified schema changed"));
+        }
         Ok(shard)
     }
 
@@ -96,6 +119,10 @@ impl LogicalTable {
 
     async fn write_target(&self, key: &str, deleting: bool) -> Result<&Shard, DatabaseError> {
         let schema = self.validate_shards().await?;
+        self.directory
+            .verification(self.shards[0].query.database())
+            .await
+            .map_err(binding_error)?;
         let target = match self.directory.lookup(key).await.map_err(binding_error)? {
             Some(binding) => self.binding(&binding)?,
             None => self.locate_unmapped(key, stable_hash(key)).await?,
