@@ -2638,6 +2638,7 @@ dependencies = [
  "inertia-laravel-rust",
  "js-sys",
  "laravel-rust 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=015c6f37791643b10de469739e74047f35427df2)",
+ "laravel-rust-database 0.3.0 (git+https://github.com/bosunski/rust-framework.git?rev=015c6f37791643b10de469739e74047f35427df2)",
  "laravel-workers-build",
  "laravel-workers-commands",
  "minijinja",

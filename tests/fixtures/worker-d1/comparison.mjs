@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { maintain } from '../../../scripts/d1/placements.mjs';
-import { bucket, hashKey, planMove, planTransition, resumeMove, resumeTransition } from './buckets.mjs';
+import { bucket, hashKey, planMove, planTransition, prepareDeployment, resumeMove, resumeTransition } from './buckets.mjs';
 
 const rows = Array.from({ length: 30_000 }, (_, i) => ({
     id: String(i).padStart(6, '0'),
@@ -371,4 +371,39 @@ export async function compareTotals(t, single, buckets, install, active) {
     const empty = await measure(t, 'empty counts', counts(buckets));
     assert.deepEqual(empty.data, [0, 0, 0]);
     assert.equal(empty.rows.read, results.counts.rows.read);
+}
+
+export async function comparePrepared(t, single, buckets, config, install) {
+    await seedBuckets(t, single, buckets);
+    await buckets.update(install);
+    await measure(t, 'provision', buckets.get('/api/no-such-route'), 404);
+    await buckets.update(config);
+    const id = 'incident-41';
+    const remove = '/api/reports/delete-table/' + id;
+    const before = await measure(t, 'cold before', buckets.insert(id));
+    assert.deepEqual(before.data, { id });
+    assert.equal((await measure(t, 'reset', buckets.post(remove))).data, 1);
+
+    const next = structuredClone(config);
+    const topology = next.vars.D1_TABLE_SHARDS;
+    const audit = moveMeter(await buckets.env());
+    const { manifest, guard } = await prepareDeployment(buckets, audit.query, topology);
+    await measure(t, 'audit guard', guard);
+    reportMove(t, 'audit', audit, manifest);
+    topology.prepared = manifest;
+    await buckets.update(next);
+    const after = await measure(t, 'cold after', buckets.insert(id));
+    assert.deepEqual(after.data, (await measure(t, 'create single', single.insert(id))).data);
+    assert.ok(calls(after) <= 20);
+    assert.ok(after.rows.read <= 200);
+    assert.equal(after.rows.written, before.rows.written);
+
+    const warm = await measure(t, 'warm prepared', buckets.find(id));
+    assert.deepEqual(warm.data, { id });
+    assert.equal(warm.rows.written, 0);
+    const page = '/api/reports/page-20';
+    const result = await measure(t, 'prepared page', buckets.get(page));
+    assert.deepEqual(result.data, (await measure(t, 'page single', single.get(page))).data);
+    assert.equal(result.data.total, 30000);
+    assert.equal((await measure(t, 'prepared delete', buckets.post(remove))).data, 1);
 }

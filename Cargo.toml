@@ -23,7 +23,7 @@ vite = ["dep:minijinja", "dep:serde_json", "laravel-rust/minijinja"]
 vite-build = ["laravel-workers-build/vite-build"]
 d1-database = ["dep:serde", "dep:serde-wasm-bindgen", "dep:wasm-bindgen", "dep:js-sys", "laravel-rust/database-external-sqlite", "worker/d1"]
 # Local workerd experiment. Never enabled by d1-database itself.
-d1-bucket-move-fixture = ["d1-database"]
+d1-bucket-move-fixture = ["d1-database", "dep:fixture_database"]
 do-database = ["dep:serde", "dep:serde-wasm-bindgen", "dep:wasm-bindgen", "laravel-rust/database-external-sqlite"]
 r2-storage = []
 email = []
@@ -49,6 +49,8 @@ tracing = { version = "0.1", optional = true }
 tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"], optional = true }
 inertia = { package = "inertia-laravel-rust", version = "0.1.2", default-features = false, optional = true }
+# The fixture needs read-only catalog names before invoking any migration.
+fixture_database = { package = "laravel-rust-database", git = "https://github.com/bosunski/rust-framework.git", rev = "015c6f37791643b10de469739e74047f35427df2", default-features = false, optional = true }
 laravel-rust = { git = "https://github.com/bosunski/rust-framework.git", rev = "015c6f37791643b10de469739e74047f35427df2", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
 serde-wasm-bindgen = { version = "0.6", optional = true }

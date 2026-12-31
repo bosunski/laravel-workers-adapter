@@ -227,3 +227,41 @@ and wrote two instead of one. Trigger validation adds work to every probe.
 Use only adapter writes. Direct counter edits, restores, replacement writes,
 schema changes and changing the threshold require a separate offline audit
 and rebuild. This fixture has no automatic repair or counter migration.
+
+## Prepared bucket startup
+
+Use `--test-name-pattern='prepared bucket'` for the local immutable-build
+experiment. While traffic is drained, boot normally with the final code,
+bindings and migration catalog. Finish any totals installation first.
+`prepareDeployment` checks the same Worker’s global count guards, compares
+all physical markers, definitions and ledgers, and reconciles counters
+when present. Only then does it publish the revision in the directory.
+Use the returned manifest as `D1_TABLE_SHARDS.prepared` in the same build.
+
+The 281-byte manifest in this fixture pins a revision, owner, table SQL
+and ledger. Prepared startup checks the compiled migration names without
+running migration code. This uses the pinned database crate’s internal
+catalog trait only under the fixture feature. The directory must match
+the audited revision and layout. Each touched shard must pass identity,
+ownership, generation, schema and ledger checks. Untouched shard failures
+can go undetected until a request reaches that shard. Global reads still
+visit them all.
+
+| Cold create with 30,000 records | Calls | Rows read | Rows written |
+| --- | ---: | ---: | ---: |
+| 2 shards | 34 → 20 | 175 → 128 | 3 |
+| 10 shards | 74 → 20 | 463 → 128 | 3 |
+| 100 shards | 524 → 20 | 3,703 → 128 | 3 |
+| 100 shards with totals | 524 → 20 | 5,332 → 165 | 4 |
+
+The probe targets a non-reference shard. Warm lookup remains 11 calls.
+The bound covers D1 calls and measured rows. Enumerating bindings and
+transferring and checking the published layout still scale with shard count.
+
+On 100 existing shards, ordinary provisioning used 515 calls, read 3,645
+rows and wrote zero. The guard and operator audit added 526 calls, 99,523
+reads and three writes. With totals, installation used 815 calls, 38,347
+reads and 600 writes. Its audit added 726 calls, 43,659 reads and three
+writes. Re-audit offline after any code, dependency, schema, binding or
+ledger change. Migration names cannot detect edits to an existing migration.
+Keep the same release throughout and retire old Workers before switching.

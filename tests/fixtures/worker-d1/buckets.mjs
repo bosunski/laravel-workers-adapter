@@ -365,3 +365,73 @@ export async function resumeTransition(access, plan) {
     }
     return 'active';
 }
+
+// After a normal cold boot under the same immutable build, verify every
+// published binding and seal the exact layout. Drain all Workers during
+// rollout. Only the local operator can issue a new revision.
+export async function prepareDeployment(app, query, topology) {
+    const env = await app.env();
+    assert.deepEqual(env.D1_TABLE_SHARDS, topology, 'Worker configuration differs from audit');
+    assert.equal(topology.routing, 'buckets-v1');
+    assert.equal(topology.connection, 'incident_store');
+    assert.equal(topology.table, 'incidents');
+    assert.equal(topology.key, 'id');
+    assert.equal(topology.directory, 'DIRECTORY');
+    assert.equal(topology.prepared, undefined);
+    assert.ok(!topology.totals?.install);
+
+    // Check every binding using the adapter's own exact schema, key,
+    // generation and trigger guards before issuing a new revision.
+    const guard = await app.get('/api/reports/window-counts');
+    assert.equal(guard.status, 200, 'Worker rejected the deployment audit');
+    const { shards, owner } = await publication(query);
+    const layout = JSON.parse(shards);
+    assert.deepEqual(layout.shards.map(marker => marker.binding), topology.bindings);
+    assert.equal(await history(query, topology.bindings[0]), shards);
+    const manifests = [];
+    for (const marker of layout.shards) {
+        const { binding, identity, partition_key, ...state } = await metadata(query, marker.binding);
+        assert.deepEqual({ binding, identity }, marker);
+        assert.equal(partition_key, null);
+        assert.deepEqual(state, { owner, base: layout.initial_shards, generation: layout.shards.length });
+        const rows = await query(binding, `SELECT sql AS definition,
+            (SELECT json_group_array(json_array(migration, batch, id))
+             FROM (SELECT migration, batch, id FROM migrations ORDER BY migration)) AS ledger
+            FROM sqlite_schema WHERE name = 'incidents' AND type = 'table'`);
+        assert.equal(rows.length, 1);
+        assert.ok(JSON.parse(rows[0].ledger).length > 0);
+        manifests.push(rows[0]);
+        if (topology.totals) {
+            await auditTotals(query, binding, topology.totals);
+        }
+    }
+
+    const [reference] = manifests;
+    for (const manifest of manifests) {
+        assert.deepEqual(manifest, reference, 'Unequal schema or migration ledger');
+    }
+    const { definition, ledger } = reference;
+    assert.ok(Buffer.byteLength(definition + ledger) <= 4096);
+    const revision = crypto.randomUUID().replaceAll('-', '');
+    await query('DIRECTORY', `CREATE TABLE IF NOT EXISTS _laravel_d1_prepared (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        revision TEXT NOT NULL, owner TEXT NOT NULL, definition TEXT NOT NULL,
+        ledger TEXT NOT NULL, layout TEXT NOT NULL)`);
+    const issued = await query('DIRECTORY', `INSERT OR REPLACE INTO _laravel_d1_prepared
+        SELECT 1, ?, ?, ?, ?, shards FROM _laravel_d1_table_topologies
+        WHERE connection = ? AND shards = ? RETURNING revision`, revision, owner, definition, ledger, namespace, shards);
+    assert.deepEqual(issued, [{ revision }]);
+    return { manifest: { revision, owner, definition, ledger }, guard };
+}
+
+async function auditTotals(query, binding, { column, minimum }) {
+    assert.match(column, /^[A-Za-z0-9_]+$/);
+    const matches = '`' + column + '` >= ?1';
+    const rows = await query(binding, `SELECT * FROM _laravel_d1_totals WHERE singleton = 1`);
+    const expected = await query(binding, `SELECT 1 AS singleton, count(*) AS total,
+        count(*) FILTER (WHERE typeof(id) <> 'text') AS invalid,
+        count(*) FILTER (WHERE ${matches}) AS matched,
+        count(*) FILTER (WHERE typeof(id) <> 'text' AND ${matches}) AS bad
+        FROM incidents`, minimum);
+    assert.deepEqual(rows, expected, 'Inconsistent bucket totals');
+}

@@ -154,12 +154,17 @@ impl Directory {
         }
     }
 
+    pub(super) async fn check_unowned(&self) -> worker::Result<()> {
+        ShardedD1::check_unowned(&self.database).await?;
+        Ok(())
+    }
+
     pub(super) async fn bootstrap(
         &self,
         databases: &[D1Sqlite],
         topology: &Topology,
     ) -> worker::Result<String> {
-        ShardedD1::check_unowned(&self.database).await?;
+        self.check_unowned().await?;
         // A mistaken directory may be the next empty shard. Verify the existing
         // claim before creating any metadata that would prevent a corrected retry.
         let owner = self.owner(databases, topology).await?;
@@ -257,13 +262,34 @@ impl Directory {
             shards: String,
         }
 
+        let query = "SELECT table_name, key_column, shards FROM _laravel_d1_table_topologies
+                 WHERE connection = ?1";
+        let params = vec![self.connection.as_str().into()];
+        #[cfg(feature = "d1-bucket-move-fixture")]
+        let (query, params) = if let Some(prepared) = &topology.prepared {
+            let sql = format!(
+                "{query} AND EXISTS (
+                    SELECT 1 FROM _laravel_d1_prepared
+                    JOIN _laravel_d1_owners USING (owner)
+                    WHERE scope = 'table:' || ?1 AND revision = ?2 AND owner = ?3
+                      AND definition = ?4 AND ledger = ?5 AND layout = shards
+                )"
+            );
+            let mut values = params;
+            values.extend([
+                wasm_bindgen::JsValue::from_str(&prepared.revision),
+                prepared.owner.as_str().into(),
+                prepared.definition.as_str().into(),
+                prepared.ledger.as_str().into(),
+            ]);
+            (sql, values)
+        } else {
+            (query.to_owned(), params)
+        };
         let entry = self
             .database
-            .prepare(
-                "SELECT table_name, key_column, shards FROM _laravel_d1_table_topologies
-                 WHERE connection = ?1",
-            )
-            .bind(&[self.connection.as_str().into()])?
+            .prepare(query)
+            .bind(&params)?
             .first::<Entry>(None)
             .await?;
         let Some(entry) = entry else {

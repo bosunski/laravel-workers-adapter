@@ -8,8 +8,8 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { localQueries, remoteQueries } from '../../../scripts/d1-placements.mjs';
 import { maintain } from '../../../scripts/d1/placements.mjs';
-import { planMove, planTransition, resumeMove, resumeTransition } from './buckets.mjs';
-import { compareLayouts, compareTotals, compareTransition } from './comparison.mjs';
+import { planMove, planTransition, prepareDeployment, resumeMove, resumeTransition } from './buckets.mjs';
+import { compareLayouts, comparePrepared, compareTotals, compareTransition } from './comparison.mjs';
 
 const { createTestHarness, getPlatformProxy } = createRequire(realpathSync(process.argv[2]))('wrangler');
 const origin = 'https://shards.example';
@@ -3012,3 +3012,123 @@ test('bucket totals reject an unapplied threshold change and survive a lost inse
     assert.equal((await app.insert('incident-41')).status, 500);
     assert.deepEqual((await (await app.get('/api/reports/counts')).json()).data, [3, 1, 0, 0]);
 });
+
+async function preparedFixture(t) {
+    const config = bucketConfig();
+    const app = await start(t, config);
+    assert.deepEqual(await allIncidents(app), []);
+    const env = await app.env();
+    await reportColumns(env.DB_01);
+    await reportColumns(env.DB_02);
+    await app.update(revision(config, 1));
+    assert.deepEqual(await reportResponse(app, 'window-counts'), [0, 0, 0]);
+    const topology = config.vars.D1_TABLE_SHARDS;
+    topology.prepared = (await prepareDeployment(app, localQueries(await app.env()), topology)).manifest;
+    await app.update(config);
+    assert.equal((await app.insert('incident-41')).status, 200);
+    return { app, config, env: await app.env() };
+}
+
+test('prepared bucket deployment refuses stale warm and cold revisions', async t => {
+    const { app, config, env } = await preparedFixture(t);
+    const next = structuredClone(config);
+    const revisionId = crypto.randomUUID().replaceAll('-', '');
+    next.vars.D1_TABLE_SHARDS.prepared.revision = revisionId;
+    await env.DIRECTORY.prepare('UPDATE _laravel_d1_prepared SET revision = ?').bind(revisionId).run();
+
+    assert.equal((await app.insert('new')).status, 500);
+    assert.equal((await app.get('/api/reports/page-20')).status, 500);
+    await app.update(revision(config, 2));
+    assert.equal((await app.find('incident-41')).status, 500);
+
+    await app.update(next);
+    assert.deepEqual(await (await app.find('incident-41')).json(), { id: 'incident-41' });
+    assert.equal(await (await app.find('new')).json(), null);
+});
+
+for (const [label, sql] of [
+    ['stale ledger', 'UPDATE migrations SET batch = batch + 1'],
+    ['missing migration', 'DELETE FROM migrations'],
+    ['schema drift', 'ALTER TABLE incidents ADD COLUMN extra TEXT'],
+    ['lost marker', 'DELETE FROM _laravel_d1_buckets'],
+    ['wrong identity', "UPDATE _laravel_d1_identity SET identity = 'other'"],
+    ['wrong owner', "UPDATE _laravel_d1_owner SET owner = 'other'"],
+    ['copy in progress', 'UPDATE _laravel_d1_buckets SET generation = -2'],
+]) {
+    test('prepared bucket deployment checks a touched shard with ' + label, async t => {
+        const { app, config, env } = await preparedFixture(t);
+        await env.DB_02.prepare(sql).run();
+
+        assert.equal((await app.find('incident-41')).status, 500);
+        assert.equal((await app.post('/api/reports/delete-table/incident-41')).status, 500);
+        assert.equal((await app.get('/api/reports/page-20')).status, 500);
+        assert.equal((await app.get('/api/incidents')).status, 500);
+
+        await app.update(revision(config, 2));
+        assert.equal((await app.insert('a')).status, 200);
+        assert.equal((await app.insert('new')).status, 500);
+        assert.deepEqual(await ids((await app.env()).DB_02), [['incident-41']]);
+    });
+}
+
+test('prepared bucket deployment rejects a different catalog before running migrations', async t => {
+    const { app, config, env } = await preparedFixture(t);
+    const manifest = config.vars.D1_TABLE_SHARDS.prepared;
+    manifest.ledger = JSON.stringify([['old_migration', 1, 1]]);
+    for (const db of [env.DB_01, env.DB_02]) {
+        await db.prepare("UPDATE migrations SET migration = 'old_migration'").run();
+    }
+    await env.DIRECTORY.prepare('UPDATE _laravel_d1_prepared SET ledger = ?').bind(manifest.ledger).run();
+
+    await app.update(revision(config, 3));
+    assert.equal((await app.insert('a')).status, 500);
+    const current = await app.env();
+    assert.deepEqual(await current.DB_01.prepare('SELECT migration FROM migrations').raw(), [['old_migration']]);
+    assert.deepEqual(await ids(current.DB_01), []);
+});
+
+test('prepared bucket audit rejects unequal ledgers before publishing a revision', async t => {
+    const { app, config } = await preparedFixture(t);
+    const previous = config.vars.D1_TABLE_SHARDS.prepared;
+    const normal = bucketConfig();
+    await app.update(normal);
+    assert.equal((await app.get('/api/reports/window-counts')).status, 200);
+    const env = await app.env();
+    await env.DB_02.prepare('UPDATE migrations SET batch = 2').run();
+    await assert.rejects(prepareDeployment(app, localQueries(env), normal.vars.D1_TABLE_SHARDS),
+        /Unequal schema or migration ledger/);
+    assert.equal(await env.DIRECTORY.prepare('SELECT revision FROM _laravel_d1_prepared').first('revision'),
+        previous.revision);
+});
+
+for (const size of [2, 10, 100]) {
+    test('prepared bucket cold create on ' + size + ' shards with 30k rows', { timeout: 120000 }, async t => {
+        const config = sizedBuckets(size);
+        const app = await comparisonFixture(t, config);
+        await comparePrepared(t, await singleFixture(t), app, revision(config, 2), revision(config, 1));
+    });
+}
+
+test('prepared bucket cold create with transactional totals on 100 shards', { timeout: 120000 }, async t => {
+    const config = sizedBuckets(100);
+    const app = await comparisonFixture(t, config);
+    await comparePrepared(t, await singleFixture(t), app, withTotals(config), withTotals(config, true));
+});
+
+for (const [label, change, error] of [
+    ['missing trigger', 'DROP TRIGGER _laravel_d1_insert', /Worker rejected/],
+    ['missing counter', 'DELETE FROM _laravel_d1_totals', /Worker rejected/],
+    ['incorrect counter', 'UPDATE _laravel_d1_totals SET total = 10', /Inconsistent bucket totals/],
+]) {
+    test('prepared bucket audit preserves the previous revision after ' + label, async t => {
+        const { app, env } = await totalsFixture(t);
+        const topology = env.D1_TABLE_SHARDS;
+        const query = localQueries(env);
+        const { manifest } = await prepareDeployment(app, query, topology);
+        await env.DB_02.prepare(change).run();
+
+        await assert.rejects(prepareDeployment(app, query, topology), error);
+        assert.equal(await env.DIRECTORY.prepare('SELECT revision FROM _laravel_d1_prepared').first('revision'),
+            manifest.revision);
+    });
+}

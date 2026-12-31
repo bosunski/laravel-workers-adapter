@@ -1,5 +1,7 @@
 mod buckets;
 mod directory;
+#[cfg(feature = "d1-bucket-move-fixture")]
+mod prepared;
 mod read;
 mod totals;
 mod write;
@@ -44,6 +46,8 @@ struct Topology {
     routing: Routing,
     #[cfg_attr(not(feature = "d1-bucket-move-fixture"), serde(skip))]
     totals: Option<totals::Totals>,
+    #[cfg(feature = "d1-bucket-move-fixture")]
+    prepared: Option<prepared::Prepared>,
     connection: String,
     table: String,
     key: String,
@@ -87,6 +91,15 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
         return Err(Error::RustError(
             "Invalid D1_TABLE_SHARDS configuration".into(),
         ));
+    }
+
+    #[cfg(feature = "d1-bucket-move-fixture")]
+    if topology
+        .prepared
+        .as_ref()
+        .is_some_and(|prepared| !prepared.valid(&topology))
+    {
+        return Err(Error::RustError("Invalid prepared D1 configuration".into()));
     }
 
     let env = SendWrapper::new(env.clone());
@@ -171,6 +184,13 @@ async fn prepare_shards(
         return Err(
             binding_error("No migrations target the configured D1 shard connection").into(),
         );
+    }
+
+    #[cfg(feature = "d1-bucket-move-fixture")]
+    if let Some(prepared) = &topology.prepared {
+        return Ok(prepared
+            .open(directory, topology, &databases[0], &catalog)
+            .await?);
     }
 
     let owner = directory
@@ -284,6 +304,14 @@ fn schema_sql(topology: &Topology, totals: Option<&totals::Totals>) -> String {
                  HAVING count(*) = 1 AND max(type) = 'table'"
             .into(),
     };
+    #[cfg(feature = "d1-bucket-move-fixture")]
+    let extra = topology
+        .prepared
+        .as_ref()
+        .map(|manifest| manifest.schema_guard(topology.bindings.len()))
+        .unwrap_or_default();
+    #[cfg(not(feature = "d1-bucket-move-fixture"))]
+    let extra = "";
     format!(
         "SELECT tbl.sql AS definition FROM ({definition}) AS tbl
              JOIN pragma_table_info(?1) AS column_info
@@ -291,7 +319,7 @@ fn schema_sql(topology: &Topology, totals: Option<&totals::Totals>) -> String {
              JOIN pragma_index_xinfo(idx.name) AS part ON part.cid = column_info.cid
              WHERE column_info.pk = 1 AND column_info.name = ?2
                AND upper(column_info.type) IN ('TEXT', 'VARCHAR') AND part.coll = 'BINARY'
-               AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk > 1)"
+               AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk > 1){extra}"
     )
 }
 
