@@ -398,9 +398,9 @@ impl Project {
             .and_then(|package| package.get("version"))
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if framework_version != "0.3.0" {
+        if framework_version != "0.7.0" {
             return Err(Error::msg(format!(
-                "Workers setup expects Laravel Rust 0.3.0; found {framework_version:?}."
+                "Workers setup expects Laravel Rust 0.7.0; found {framework_version:?}."
             )));
         }
         let adapter_rev = package("laravel-workers")
