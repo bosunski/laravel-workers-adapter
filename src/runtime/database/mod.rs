@@ -4,11 +4,19 @@
 mod d1;
 #[cfg(feature = "do-database")]
 pub(super) mod durable;
+#[cfg(feature = "d1-database")]
+pub(crate) mod logical_d1;
+#[cfg(feature = "d1-database")]
+mod sharded_d1;
 
 #[cfg(feature = "d1-database")]
 pub use d1::{D1Migrations, D1Sqlite};
 #[cfg(feature = "do-database")]
 pub use durable::{DurableLaravel, DurableSqlite};
+#[cfg(feature = "d1-database")]
+pub(crate) use sharded_d1::BindingMigrations;
+#[cfg(feature = "d1-database")]
+pub use sharded_d1::{ShardedD1, ShardedD1Error};
 
 fn binding_error(error: impl std::fmt::Display) -> laravel::db::DatabaseError {
     laravel::db::DatabaseError::Protocol(error.to_string())

@@ -13,7 +13,7 @@ Start in the root of a working Laravel Rust React Inertia starter with Rust 1.99
 (via rustup), Cargo, Node.js 24, and npm. Install the adapter with its console commands:
 
 ```sh
-cargo add laravel-workers --git https://github.com/bosunski/laravel-workers-adapter --tag v0.3.0 --features commands
+cargo add laravel-workers --git https://github.com/bosunski/laravel-workers-adapter --tag v0.4.0 --features commands
 ```
 
 In `src/main.rs`, register the command provider before `.run()`:
@@ -131,7 +131,7 @@ it with `worker_entry!(crate::configure(), views = "resources/templates")`.
 For a custom Vite frontend, install the plugin matching the adapter release:
 
 ```sh
-npm install --save-dev https://codeload.github.com/bosunski/laravel-workers-adapter/tar.gz/v0.3.0
+npm install --save-dev https://codeload.github.com/bosunski/laravel-workers-adapter/tar.gz/v0.4.0
 ```
 
 Replace the Inertia plugin in your Vite plugins list with `workersInertia()`
@@ -192,6 +192,193 @@ connection. To commit several writes together on D1 or object SQLite, use
 The starter uses cookie sessions on Workers. For database sessions, include
 Laravel’s sessions table in the catalog and add `.database_sessions("d1")`
 after `.d1("d1", "DB")?` in a [custom entry](#customize-the-worker-entry).
+
+#### Logical D1 tables
+
+The starter can map one named Laravel connection to a table spread across
+multiple D1 databases. Give the model and its migration the same connection
+name. Configure `D1_TABLE_SHARDS` as an object in Wrangler's `vars`, for example
+
+```json
+{
+    "routing": "buckets-v1",
+    "connection": "post_store",
+    "table": "posts",
+    "key": "id",
+    "directory": "DIRECTORY",
+    "bindings": ["DB_01", "DB_02"]
+}
+```
+
+Keep the primary `DB` binding. Use a dedicated directory and at least two
+fresh data databases. Use identical table definitions, a single binary text
+primary key and no application triggers. Each migration must target the named
+connection. Keep the published binding list in its exact order.
+
+```rust
+let page = Post::query()
+    .filter(Post::priority.ge(2))
+    .order_by(Post::priority.desc())
+    .order_by(Post::id.asc())
+    .paginate(20)
+    .await?;
+```
+
+- `all()` and unbounded reads buffer matches across shards. Select the key
+  and any sort columns. Supported filters include grouped comparisons,
+  null checks, `IN`, ranges and text searches. Joins, grouping and arbitrary
+  expressions are unsupported. Full reads reject duplicate matching IDs.
+- `count()` sums one aggregate row per shard, then applies any offset and
+  limit once. D1 still checks matching keys for invalid types. Counts and
+  paginator totals include every physical match, so duplicate IDs introduced
+  outside the adapter can inflate them. A scalar count cannot detect those
+  duplicates.
+- Ordering and pagination require default SQLite collations and numeric
+  sort values within JavaScript's safe range. Limits and offsets apply
+  globally. The key breaks ties and supplies a default page order. For
+  `cursor_paginate()`, use a unique order of non-null columns including the
+  key. Laravel builds the cursor from the query's order.
+- A limited read fetches at most the requested number of models per shard,
+  including Laravel's extra lookahead row for simple and cursor pages.
+  For deep offsets the adapter samples the sort columns and key, skips
+  blocks of rows and reuses the other shards’ samples. It finishes with
+  at most 16 buffered sort tuples per shard, then loads the page.
+  Worker memory scales with page size and shard count, independent of
+  the offset. D1 can still scan or sort many rows per probe. Index the
+  filter and order columns and prefer cursors for long traversals.
+- Pages reject duplicate IDs among the rows merged for the page. A duplicate
+  outside those candidates can inflate totals or shift page boundaries.
+  After external writes or restores, use an unfiltered full read to check
+  all IDs on a static table that fits in memory. A cursor walk can miss
+  equal keys on opposite sides of a page boundary.
+- Use one explicit text ID per insert or exact key equality for an update
+  or delete. Updates accept bound non-key assignments. Mutating inbound
+  foreign-key actions for that operation are rejected. Secondary uniqueness
+  and foreign keys are local to each database.
+
+There is no cross-shard transaction or snapshot. Separate statements can
+observe different data, including the count and page reads in `paginate()`.
+
+**Storage format.** The directory and first shard both record `buckets-v1`,
+the original shard count, each published size and the ordered identities.
+The adapter hashes the exact UTF-8 bytes of each ID with 32-bit FNV-1a,
+modulo 16,384. Initial owners get buckets round-robin in ascending order.
+For each appended database, divide the bucket count evenly, giving one
+extra to each of the first remainder shards. Each donor keeps its prefix
+up to that quota. The new shard receives the suffixes in donor order.
+Only its share moves. Never expand by editing the binding list.
+
+Point operations verify the publication and physical generation. Each
+write checks the generation in its SQL statement. A lost acknowledgement
+can mean the write succeeded. Read back the ID before retrying. Use only
+adapter writes. Stop traffic after any restore until ownership and contents
+have been independently checked. Generation checks cannot detect lost rows
+within the same generation.
+
+The earlier experimental per-record and unversioned formats cannot be
+adopted by changing configuration. Keep those deployments on their original
+code until exported and verified on fresh databases. The separate
+`ShardedD1` partition API and ordinary `DB` connection are unchanged.
+
+**Transactional counts.** After the integer column exists, drain traffic,
+add `"totals": {"column":"priority","minimum":2,"install":true}` to
+`D1_TABLE_SHARDS` and boot the ordinary Worker once. Remove `install`
+before serving. Each database creates the counter, three triggers and
+initial totals in a single batch. Retry incomplete installation with the
+same settings. All-row counts and the exact bound predicate `priority >= 2`
+read the counters. Other filters still scan. Direct writes, trigger changes
+and threshold changes require a separate offline audit and rebuild.
+
+**Prepared startup.** Ordinary boot applies migrations and checks all
+bindings. A prepared manifest pins the audited schema, migration ledger,
+revision and owner. Boot checks the compiled migration names and reference
+shard without running migrations. Other shards are checked as queries reach
+them. Re-audit offline after any code, dependency, schema, binding or ledger
+change. Migration names cannot detect edits to an existing migration.
+
+See the [local workerd measurements](tests/fixtures/worker-d1/COMPARISON.md)
+for request costs and limits of the coordinated cutover tests.
+
+#### Manage logical D1 tables
+
+Use the app's native Laravel console and the same migration catalog as the
+Worker. First boot the ordinary Worker once on fresh databases, check that
+the named migrations succeeded and finish any totals installation. The
+commands expect top-level JSONC configuration with explicit, distinct
+database UUIDs for `DB`, the directory and all shards. Use dedicated shards
+with one application table, ordinary indexes, and no foreign keys, hidden
+columns or additional triggers. Use a single operator from one checkout.
+
+**Before changing anything**, stop the Worker, scheduled tasks, consumers
+and all other access. Back up the directory, every shard, configuration and
+code together. Keep them offline until verification and restart are complete.
+`--offline` acknowledges that you have done this. The command cannot stop
+traffic or coordinate other hosts.
+
+```sh
+cargo run -- workers:d1:upgrade
+cargo run -- workers:d1:prepare --offline
+cargo run -- workers:d1:expand --offline --shards=3
+cargo run -- workers:d1:upgrade
+cargo run -- workers:dev
+```
+
+- `upgrade` is a read-only compatibility check in this release. It verifies
+  both publications, physical identities, schema, migration names, counters,
+  routing and any active preparation. It never adopts a prototype or moves
+  data. Missing, unknown and conflicting layouts fail closed. Export older
+  experimental deployments using their original code, then import into a
+  fresh, verified v1 installation.
+- `prepare` is optional. It audits all shards and writes a new revision to
+  the directory and config. Run `workers:d1:prepare --offline --retire`
+  with the current release **before** changing the schema or catalog.
+  Restart in ordinary mode for migrations and prepare again afterwards.
+- `expand` adds exactly one binding, such as `DB_03`. Repeat with
+  `--shards=4`, then `--shards=5` as needed. The command runs the named,
+  schema-only migrations in private in-memory SQLite. Their resulting
+  table and index SQL must match the published shards exactly. It installs
+  that schema and the verified ledger on an empty destination. It fences
+  old writes, copies moving rows, checks typed row digests, removes verified
+  originals, rechecks both sides and publishes the next layout. Prepared
+  configurations receive a new revision. Shrinking is unsupported.
+
+These checks scan all data. Expansion makes multiple passes even if only
+a small share moves. Use UTF-8 text keys and SQLite integer, text, blob or
+NULL values. Encoded rows must be under 80,000 bytes including SQL syntax
+and hex encoding. Check [D1 limits](https://developers.cloudflare.com/d1/platform/limits/)
+and allow for query costs, maintenance time and space for both copies.
+
+**Local use.** The default is Wrangler's local state. Pass `--persist-to`
+with the same directory as `wrangler dev` for custom state. The first
+mutating command copies `wrangler.jsonc` to `wrangler.local.jsonc`. Further
+local commands and `workers:dev` use that copy. Deployment configuration
+stays separate. Keep the local file ignored and sync unrelated changes
+manually. With `--config custom.jsonc`, use the resulting
+`custom.local.jsonc` explicitly in Wrangler. To reset a disposable test,
+stop all processes and archive the local config **together with** the
+corresponding local persistence directory. Start with fresh local state.
+Never remove only the config or reset an interrupted operation.
+
+**Remote use.** Pass `--remote` to each D1 command and select the deployment
+config with `--config` if needed. Set its `account_id`, the matching
+`CLOUDFLARE_ACCOUNT_ID` and an appropriately scoped `CLOUDFLARE_API_TOKEN`
+in the environment. Avoid preview IDs and environment overrides. Expansion
+uses Wrangler to create a database and the D1 HTTP API for SQL. It changes
+the selected config on disk. Review the diff, run the remote compatibility
+check and deploy the matching Worker separately before resuming traffic.
+Remote transport is tested against a local stub. Rehearse on isolated
+databases before relying on it.
+
+**Recovery.** Keep traffic stopped. Preserve the private
+`.wrangler/laravel-d1.json` checkpoint beside the config, including after
+a lost response. Retry the same command from the same directory with the
+same options, code and config. The operator checks the original plan,
+recovers a newly created database by name and resumes the interrupted phase.
+Once active it never replays the copy. If the checkpoint is missing or the
+checks disagree, inspect the databases offline. To roll back, restore the
+entire coordinated backup and matching release, verify all records and
+account for any later writes before reopening. Reverting just the config
+or Worker cannot undo a cutover. No database is automatically dropped.
 
 ### Durable Objects with HTTP and RPC
 
