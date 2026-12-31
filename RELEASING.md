@@ -24,6 +24,15 @@ The check builds for Wasm and starts with empty local Workers storage. It covers
 Laravel HTTP routing, D1 rollback and migrations, Durable Object SQLite, and
 Workflows.
 
+The logical D1 fixture also compares Laravel pagination on one database
+and 100 shards with 30,000 interleaved rows. It enforces separate budgets
+for the first request after a Worker restart and for warm pages, including
+deep offsets. The counters include metadata and initialization. Each
+`batch()` or `exec()` counts as one binding call and its SQL statements
+are counted individually. Production latency and billed rows can vary
+even at the same call count. Check the
+[D1 limits](https://developers.cloudflare.com/d1/platform/limits/) for the target plan.
+
 For a framework upgrade, also verify the [compatibility tenets](COMPATIBILITY.md#what-counts-as-compatible).
 Record the official starter revision and results on native PostgreSQL and local
 D1. List any third-party packages exercised, their versions, and gaps in coverage.

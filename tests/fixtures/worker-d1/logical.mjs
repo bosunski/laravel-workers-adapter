@@ -246,9 +246,128 @@ test('model and table counts match one database including filtered and empty set
     }
 });
 
+function measuredConfig(config) {
+    return { ...config, main: 'trace.mjs', compatibility_flags: ['nodejs_als'] };
+}
+
+function traceSql() {
+    const config = measuredConfig(structuredClone(expanded));
+    config.vars.TEST_TRACE_SQL = '1';
+    return config;
+}
+
+test('D1 counters cover every execution method and isolate concurrent requests', async t => {
+    const app = await start(t, measuredConfig(initial));
+    const responses = await Promise.all([app.get('/test/counters'), app.get('/test/counters')]);
+
+    for (const response of responses) {
+        assert.equal(response.status, 200);
+        assert.deepEqual(await response.json(), {
+            calls: { first: 1, all: 1, raw: 1, run: 1, batch: 1, exec: 1 },
+            statements: 7,
+        });
+    }
+});
+
+function largeLayout() {
+    const config = measuredConfig(structuredClone(expanded));
+    for (let n = 4; n <= 100; n++) {
+        const binding = 'DB_' + String(n).padStart(2, '0');
+        config.d1_databases.push({ binding, database_name: 'fixture-' + n, database_id: crypto.randomUUID() });
+        config.vars.D1_TABLE_SHARDS.bindings.push(binding);
+    }
+    return config;
+}
+
+async function hundredShards(t) {
+    const config = largeLayout();
+    const single = partitionsOnly();
+    single.vars.TEST_SINGLE_DATABASE = '1';
+    const ordinary = await start(t, single);
+    const sharded = await start(t, config);
+    assert.deepEqual(await allIncidents(ordinary), []);
+    const setup = await sharded.get('/api/incidents');
+    assert.equal(setup.status, 200, await setup.clone().text());
+    assert.deepEqual((await setup.json()).data, []);
+
+    const { DB } = await ordinary.env();
+    const env = await sharded.env();
+    const bindings = config.vars.D1_TABLE_SHARDS.bindings;
+    const insert = `
+        WITH RECURSIVE seq(n) AS (
+            SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n + 1 < ?1
+        )
+        INSERT INTO incidents SELECT printf('%06d', n * ?2 + ?3), NULL, 5 FROM seq
+    `;
+    async function seed(db, size, stride, index) {
+        await db.batch([
+            db.prepare('ALTER TABLE incidents ADD COLUMN title TEXT'),
+            db.prepare('ALTER TABLE incidents ADD COLUMN priority INTEGER NOT NULL DEFAULT 0'),
+            db.prepare(insert).bind(size, stride, index),
+            db.prepare('CREATE INDEX by_priority ON incidents(priority DESC, id ASC)'),
+        ]);
+    }
+
+    await seed(DB, 30000, 1, 0);
+    for (const [index, binding] of bindings.entries()) {
+        await seed(env[binding], 300, 100, index);
+    }
+    await sharded.update(revision(config, 1));
+    return { ordinary, sharded };
+}
+
+function callCount(stats) {
+    return Object.values(stats.calls).reduce((sum, count) => sum + count, 0);
+}
+
+function assertBudget(result, label, maxCalls, maxStatements) {
+    const calls = callCount(result);
+    const message = label + ' used ' + calls + ' D1 calls and ' + result.statements + ' statements';
+    assert.ok(calls > 0 && calls <= maxCalls, message);
+    assert.ok(result.statements >= calls && result.statements <= maxStatements, message);
+}
+
+test('100-shard pagination matches single D1 within cold and warm budgets', { timeout: 90000 }, async t => {
+    const { ordinary, sharded } = await hundredShards(t);
+    const expected = await reportResponse(ordinary, 'page-20');
+    assert.equal(expected.total, 30000);
+
+    const cold = await reportResponse(sharded, 'page-20');
+
+    assert.deepEqual(cold.data, expected);
+    assert.ok(cold.calls.batch > 0);
+    assert.ok(cold.statements > callCount(cold));
+    assertBudget(cold, 'restart', 950, 1350);
+
+    const warm = await reportResponse(sharded, 'page-20');
+
+    assert.deepEqual(warm.data, expected);
+    assert.ok(warm.calls.raw > 0);
+    assert.ok(warm.calls.first > 0);
+    assertBudget(warm, 'first page', 211, 211);
+
+    const pages = [
+        ['page-20?page=2', 311],
+        ['page-20?page=5', 311],
+        ['page-20?page=1301', 1250],
+        ['page-20?page=1500', 1350],
+        ['page-20?page=1501', 106],
+        ['simple', 106],
+        ['cursor', 106],
+        ['slice/9223372036854775807', 206],
+    ];
+    for (const [path, budget] of pages) {
+        const baseline = await reportResponse(ordinary, path);
+        const page = await reportResponse(sharded, path);
+
+        assert.deepEqual(page.data, baseline);
+        assertBudget(page, path, budget, budget);
+    }
+});
+
 test('ordinary and limited counts return one scalar row per shard', async t => {
     const { sharded } = await reportApps(t);
-    await sharded.update({ ...expanded, main: 'trace.mjs' });
+    await sharded.update(traceSql());
 
     const counts = await reportResponse(sharded, 'counts');
     const window = await reportResponse(sharded, 'window');
@@ -340,7 +459,7 @@ test('paginate(20) and deep filtered pages transfer bounded rows on 30,000 recor
     const apps = await reportApps(t);
     const { ordinary, sharded } = apps;
     await seedReports(apps, [10000, 10000, 10000]);
-    await sharded.update({ ...expanded, main: 'trace.mjs' });
+    await sharded.update(traceSql());
 
     const first = await reportResponse(sharded, 'page-20');
 
@@ -373,7 +492,7 @@ test('deep offset refills just the consumed shard across tied and empty partitio
     const apps = await reportApps(t);
     const { ordinary, sharded } = apps;
     await seedReports(apps, [0, 29999, 1]);
-    await sharded.update({ ...expanded, main: 'trace.mjs' });
+    await sharded.update(traceSql());
 
     for (const offset of [1, 80, 26000, 29998, 30000, 30001, '9223372036854775807']) {
         const path = 'slice/' + offset;
@@ -389,7 +508,7 @@ test('small offsets reuse a shard’s sorted tuples until its buffer empties', a
     const apps = await reportApps(t);
     const { ordinary, sharded } = apps;
     await seedReports(apps, [0, 80, 0]);
-    await sharded.update({ ...expanded, main: 'trace.mjs' });
+    await sharded.update(traceSql());
 
     const page = await reportResponse(sharded, 'page-20?page=2');
 
@@ -405,7 +524,7 @@ test('simple and cursor pages push lookahead and cursor comparisons to every sha
     const apps = await reportApps(t);
     const { ordinary, sharded } = apps;
     await seedReports(apps, [30, 30, 30]);
-    await sharded.update({ ...expanded, main: 'trace.mjs' });
+    await sharded.update(traceSql());
 
     const simple = await reportResponse(sharded, 'simple');
     const first = await reportResponse(sharded, 'cursor');
@@ -539,7 +658,7 @@ test('a 100-column wildcard page validates separately to stay within the D1 colu
             db.prepare('INSERT INTO incidents (id, title, priority) SELECT * FROM previous'),
         ]);
     }
-    await sharded.update({ ...expanded, main: 'trace.mjs' });
+    await sharded.update(traceSql());
 
     const page = await reportResponse(sharded, 'table-page');
 
