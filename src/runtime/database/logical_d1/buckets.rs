@@ -7,7 +7,7 @@ const BUCKETS: usize = 16_384;
 
 pub(super) fn check_layout(layout: &Layout, count: usize) -> Result<(), DatabaseError> {
     if count > BUCKETS
-        || count != layout.initial_shards
+        || count > layout.initial_shards + 1
         || (!layout.shards.is_empty() && count != layout.shards.len())
     {
         return Err(binding_error(
@@ -21,10 +21,10 @@ pub(super) fn check_layout(layout: &Layout, count: usize) -> Result<(), Database
 // generation encode the map without storing a placement for every model.
 pub(super) async fn prepare(
     database: &D1Database,
-    layout: &Layout,
-    fresh: bool,
+    base: usize,
+    published: usize,
 ) -> Result<(), DatabaseError> {
-    if fresh {
+    if published == 0 {
         database
             .batch(vec![
                 database.prepare(
@@ -38,13 +38,13 @@ pub(super) async fn prepare(
                         "INSERT INTO _laravel_d1_buckets VALUES (1, ?1, ?1)
                  ON CONFLICT(singleton) DO NOTHING",
                     )
-                    .bind(&[(layout.initial_shards as u32).into()])
+                    .bind(&[(base as u32).into()])
                     .map_err(binding_error)?,
             ])
             .await
             .map_err(binding_error)?;
     }
-    check(database, layout.initial_shards, layout.initial_shards).await
+    check(database, base, published.max(base)).await
 }
 
 // A missing publication or a data-seeding migration must never turn
@@ -84,18 +84,32 @@ impl LogicalTable {
     pub(super) fn generation_predicate(&self) -> String {
         match self.topology.routing {
             Routing::Directory => String::new(),
-            Routing::BucketsV1 => format!(" AND {}", guard(self.shards.len(), self.shards.len())),
+            Routing::BucketsV1 => format!(" AND {}", guard(self.initial_shards, self.shards.len())),
         }
     }
 
     pub(super) async fn check_generation(&self, shard: &Shard) -> Result<(), DatabaseError> {
-        check(shard.query.database(), self.shards.len(), self.shards.len()).await
+        check(
+            shard.query.database(),
+            self.initial_shards,
+            self.shards.len(),
+        )
+        .await
     }
 
     pub(super) async fn bucket_target(&self, key: &str) -> Result<&Shard, DatabaseError> {
         self.verify_layout().await?;
         let bucket = stable_hash(key) % BUCKETS;
-        let target = &self.shards[bucket % self.shards.len()];
+        // The only supported expansion transfers the last complete share
+        // of buckets to one appended database. Other IDs keep their owners.
+        let moved = self.shards.len() > self.initial_shards
+            && bucket >= BUCKETS - BUCKETS / self.shards.len();
+        let index = if moved {
+            self.initial_shards
+        } else {
+            bucket % self.initial_shards
+        };
+        let target = &self.shards[index];
         let database = target.query.database();
         let owner = self.verified_owner(target).await?;
         self.directory
@@ -133,7 +147,7 @@ impl LogicalTable {
             .ok_or_else(|| binding_error("Invalid D1 bucket values"))?;
         statement.sql = format!(
             "{columns}) select {values} where {}{returning}",
-            guard(self.shards.len(), self.shards.len())
+            guard(self.initial_shards, self.shards.len())
         );
         Ok(())
     }

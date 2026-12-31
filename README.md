@@ -300,6 +300,21 @@ any restore or external write until physical ownership and contents have
 been independently checked. The generation cannot detect lost rows or a
 restore within the same generation.
 
+The [local fixture](tests/fixtures/worker-d1/buckets.mjs) exercises one
+offline expansion. With all traffic drained, one operator snapshots the
+three-column test table, fences every shard and moves the final
+`floor(16384 / new_shard_count)` buckets to the appended database. The
+operator compares the copy with the snapshot before deleting originals,
+checks every remaining row, publishes the layout and opens the first
+shard last. Interrupted runs require the same trusted plan. After activation,
+the old generation stays fenced. Reversing a move would require a new copy.
+
+This experiment assumes stable bindings, a trusted fixture schema and
+exclusive access throughout. It scans every row and holds the entire
+snapshot in the local process. Text with embedded NULs, unsafe integer
+priorities, additional tables and triggers are outside the fixture scope.
+There is no remote migration command or HTTP maintenance route.
+
 ### Durable Objects with HTTP and RPC
 
 Enable `do-database`. First setup with this feature also adds

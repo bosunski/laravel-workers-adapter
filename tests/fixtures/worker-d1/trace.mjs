@@ -29,15 +29,18 @@ function member(target, property) {
     return value;
 }
 
-function statementProxy(statement, sql, binding) {
+function statementProxy(statement, sql, binding, params = []) {
     return new Proxy(statement, {
         get(target, property) {
             if (property === 'bind') {
-                return (...values) => statementProxy(target.bind(...values), sql, binding);
+                return (...values) => statementProxy(target.bind(...values), sql, binding, values);
             }
             if (['first', 'all', 'raw', 'run'].includes(property)) {
                 return async (...args) => {
                     const stats = record(property);
+                    if (stats.writes && /^(insert or abort into|update or abort|delete from) `incidents`/.test(sql)) {
+                        stats.writes.push({ binding, sql, params });
+                    }
                     const result = await target[property](...args);
                     if (stats.interrupt && sql.startsWith(stats.interrupt)) {
                         stats.interrupted = true;
@@ -99,6 +102,9 @@ export default {
         const interruption = request.headers.get('x-test-interrupt');
         if (interruption) {
             stats.interrupt = acknowledgements.get(interruption);
+        }
+        if (env.TEST_TRACE_WRITES) {
+            stats.writes = [];
         }
         if (env.TEST_TRACE_SQL) {
             stats.queries = [];

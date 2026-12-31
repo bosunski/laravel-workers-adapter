@@ -133,6 +133,7 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
                     identity: identity.clone(),
                 })
                 .collect();
+            let initial_shards = layout.initial_shards;
             let published_sizes = layout.published_sizes.clone();
             drop(cached);
             app.resolve::<DatabaseManager>().await?.add_sqlite_binding(
@@ -142,6 +143,7 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
                     topology: topology.clone(),
                     shards,
                     directory,
+                    initial_shards,
                     published_sizes,
                 },
             );
@@ -198,7 +200,8 @@ async fn prepare_shards(
                 return Err(binding_error("D1 shard already belongs to a partition").into());
             }
             if topology.routing == Routing::BucketsV1 {
-                buckets::prepare(database.database(), &layout, published_count == 0).await?;
+                buckets::prepare(database.database(), layout.initial_shards, published_count)
+                    .await?;
             }
             if index >= published_count {
                 layout.shards.push(marker);
@@ -278,6 +281,7 @@ struct LogicalTable {
     topology: Topology,
     shards: Vec<Shard>,
     directory: Directory,
+    initial_shards: usize,
     published_sizes: BTreeSet<usize>,
 }
 
