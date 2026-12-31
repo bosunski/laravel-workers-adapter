@@ -76,13 +76,14 @@ async function main() {
             local: { type: 'boolean' },
             remote: { type: 'boolean' },
             account: { type: 'string' },
+            generation: { type: 'string' },
             wrangler: { type: 'string' },
             'persist-to': { type: 'string' },
             steps: { type: 'string', default: '500' },
         },
     });
     if (positionals.length !== 1 || !values.config || Boolean(values.local) === Boolean(values.remote)) {
-        throw new Error('Choose preflight, status or verify, --config, and exactly one of --local or --remote');
+        throw new Error('Choose preflight, status, verify or recover, --config, and exactly one of --local or --remote');
     }
     const configPath = resolve(values.config);
     const config = JSON.parse(readFileSync(configPath, 'utf8'));
@@ -94,7 +95,7 @@ async function main() {
             throw new Error('Local options are not valid in remote mode');
         }
         const query = remoteQueries(config, values.account, process.env.CLOUDFLARE_API_TOKEN);
-        return maintain(query, topology, action, steps);
+        return maintain(query, topology, action, steps, values.generation);
     }
 
     if (!values.wrangler || !values['persist-to'] || values.account
@@ -108,7 +109,7 @@ async function main() {
         persist: { path: resolve(values['persist-to']) },
     });
     try {
-        return await maintain(localQueries(proxy.env), topology, action, steps);
+        return await maintain(localQueries(proxy.env), topology, action, steps, values.generation);
     } finally {
         await proxy.dispose();
     }

@@ -1863,7 +1863,7 @@ async function verificationFixture(t) {
     assert.deepEqual(await allIncidents(app), []);
     const env = await app.env();
     const query = localQueries(env);
-    const run = (action, steps) => maintain(query, env.D1_TABLE_SHARDS, action, steps);
+    const run = (...args) => maintain(query, env.D1_TABLE_SHARDS, ...args);
     return { app, env, query, run };
 }
 
@@ -1965,6 +1965,14 @@ test('verification CLI resumes outside the checkout with an exact binary key cur
     assert.equal(finished.generation, started.generation);
     assert.deepEqual(await seed('DIRECTORY', 'SELECT hex(record_key) AS key FROM _laravel_d1_record_placements ORDER BY key'),
         await seed('DB_01', 'SELECT hex(id) AS key FROM incidents ORDER BY key'));
+
+    await seed('DIRECTORY', "UPDATE _laravel_d1_record_placements SET binding = 'DB_02' WHERE record_key = ''");
+    const restarting = await cli('recover', '--generation', finished.generation, '--steps', '2');
+    assert.equal(restarting.phase, 'rescan');
+    assert.notEqual(restarting.generation, finished.generation);
+    assert.equal((await cli('verify')).phase, 'ready');
+    assert.deepEqual(await seed('DIRECTORY', "SELECT binding FROM _laravel_d1_record_placements WHERE record_key = ''"),
+        [{ binding: 'DB_01' }]);
 });
 
 function remoteFixture() {
@@ -2078,4 +2086,150 @@ test('verified creates enforce the maintenance key size before reserving an ID',
     assert.deepEqual(await query('DIRECTORY', 'SELECT length(CAST(record_key AS BLOB)) AS bytes FROM _laravel_d1_record_placements'),
         [{ bytes: 131072 }]);
     assert.equal((await run('preflight')).phase, 'compatible');
+});
+
+test('recovery restarts a failed generation and repairs a misplaced key without moving data', async t => {
+    const { app, env, query, run } = await verificationFixture(t);
+    await query('DB_02', "INSERT INTO incidents VALUES ('legacy')");
+    await query('DIRECTORY', "INSERT INTO _laravel_d1_record_placements VALUES ('incident_store', 'legacy', 'DB_01')");
+    await assert.rejects(run('verify'), /Duplicate key/);
+    const failed = await run('status');
+    assert.equal(failed.phase, 'retain');
+
+    const restart = await run('recover', 1, failed.generation);
+    assert.notEqual(restart.generation, failed.generation);
+    assert.equal((await app.insert('blocked')).status, 500);
+    await assert.rejects(run('recover', 1, failed.generation), /generation changed/);
+    assert.deepEqual(await run('status'), restart);
+
+    const finished = await run('verify');
+    assert.equal(finished.phase, 'ready');
+    assert.equal(finished.generation, restart.generation);
+    assert.deepEqual(await (await app.find('legacy')).json(), { id: 'legacy' });
+    assert.deepEqual(await ids(env.DB_01), []);
+    assert.deepEqual(await ids(env.DB_02), [['legacy']]);
+    assert.deepEqual(await query('DIRECTORY', 'SELECT binding FROM _laravel_d1_record_placements'), [{ binding: 'DB_02' }]);
+});
+
+test('recovery rebuilds lost placements and preserves retained reservations after expansion', async t => {
+    const { app, query, run } = await verificationFixture(t);
+    assert.equal((await app.insert('incident-40')).status, 200);
+    assert.equal((await app.insert('incident-41')).status, 200);
+    await query('DB_02', "DELETE FROM incidents WHERE id = 'incident-41'");
+    const old = await run('verify');
+    await query('DIRECTORY', 'DELETE FROM _laravel_d1_record_placements');
+    assert.equal((await app.insert('incident-41')).status, 500);
+
+    await app.update(expanded);
+    assert.deepEqual(await allIncidents(app), [{ id: 'incident-40' }]);
+    assert.equal((await app.insert('fresh')).status, 500);
+    const env = await app.env();
+    const local = localQueries(env);
+    const topology = env.D1_TABLE_SHARDS;
+    assert.deepEqual(await maintain(local, topology, 'status'), { phase: 'stale', generation: old.generation });
+
+    const next = await maintain(local, topology, 'recover', 500, old.generation);
+    assert.equal(next.phase, 'ready');
+    assert.equal((await app.insert('incident-41')).status, 200);
+    assert.equal((await app.insert('incident-40')).status, 500);
+    assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
+    assert.deepEqual(await ids(env.DB_02), [['incident-41']]);
+    assert.deepEqual(await ids(env.DB_03), []);
+
+    const repeated = await maintain(local, topology, 'recover', 500, next.generation);
+    assert.equal(repeated.phase, 'ready');
+    assert.notEqual(repeated.generation, next.generation);
+    assert.deepEqual(await local('DB_01', 'SELECT generation, count(*) AS total FROM _laravel_d1_witnesses GROUP BY generation'),
+        [{ generation: repeated.generation, total: 2 }]);
+});
+
+test('recovery from an independent directory restore rejects competing physical owners', async t => {
+    const { app, query, run } = await verificationFixture(t);
+    await run('verify');
+    await query('DIRECTORY', 'DELETE FROM _laravel_d1_verification');
+    for (const binding of ['DB_01', 'DB_02']) {
+        await query(binding, "INSERT INTO incidents VALUES ('duplicate')");
+    }
+
+    assert.equal((await app.insert('fresh')).status, 500);
+    await assert.rejects(run('recover', 500, 'unverified'), /Duplicate key/);
+    assert.equal((await run('status')).phase, 'rescan');
+    assert.equal((await app.insert('fresh')).status, 500);
+
+    await query('DB_01', "DELETE FROM incidents WHERE id = 'duplicate'");
+    const broken = await run('status');
+    const repaired = await run('recover', 500, broken.generation);
+    assert.equal(repaired.phase, 'ready');
+    assert.deepEqual(await (await app.find('duplicate')).json(), { id: 'duplicate' });
+});
+
+test('recovery reconstructs an independently lost witness store and rejects a stale seal', async t => {
+    const { app, query, run } = await verificationFixture(t);
+    await query('DB_02', "INSERT INTO incidents VALUES ('legacy')");
+    const original = await run('verify');
+
+    await query('DB_01', 'DROP TABLE _laravel_d1_witnesses');
+    assert.deepEqual(await run('status'), { phase: 'stale', generation: original.generation });
+    assert.equal((await app.insert('fresh')).status, 500);
+    const repaired = await run('recover', 500, original.generation);
+    assert.equal(repaired.phase, 'ready');
+    assert.deepEqual(await query('DB_01', 'SELECT record_key, binding FROM _laravel_d1_witnesses'),
+        [{ record_key: 'legacy', binding: 'DB_02' }]);
+
+    await query('DB_01', 'UPDATE _laravel_d1_placement_seal SET generation = ?', original.generation);
+    assert.equal((await run('status')).phase, 'stale');
+    await assert.rejects(run('verify'), /Missing verification seal/);
+    assert.equal((await app.insert('fresh')).status, 500);
+});
+
+test('recovery resumes after losing a repair acknowledgement without reviving an old reservation', async t => {
+    const { app, env, query, run } = await verificationFixture(t);
+    await query('DIRECTORY', "INSERT INTO _laravel_d1_record_placements VALUES ('incident_store', 'reserved', 'DB_01')");
+    const old = await run('verify');
+    await query('DB_02', "INSERT INTO incidents VALUES ('reserved')");
+    const interrupted = async (binding, sql, ...params) => {
+        const result = await query(binding, sql, ...params);
+        if (sql.includes('INSERT INTO _laravel_d1_record_placements')) {
+            throw new Error('Lost repair acknowledgement');
+        }
+        return result;
+    };
+
+    await assert.rejects(maintain(interrupted, env.D1_TABLE_SHARDS, 'recover', 500, old.generation),
+        /Lost repair acknowledgement/);
+    const partial = await run('status');
+    assert.equal(partial.phase, 'repair');
+    assert.notEqual(partial.generation, old.generation);
+    assert.equal((await app.insert('reserved')).status, 500);
+
+    const finished = await run('verify');
+    assert.equal(finished.phase, 'ready');
+    assert.equal(finished.generation, partial.generation);
+    assert.deepEqual(await query('DIRECTORY', 'SELECT binding FROM _laravel_d1_record_placements'), [{ binding: 'DB_02' }]);
+    assert.deepEqual(await (await app.find('reserved')).json(), { id: 'reserved' });
+});
+
+test('verified point reads use a surviving non-hash witness but reject conflicting copies', async t => {
+    const { app, query, run } = await verificationFixture(t);
+    await query('DB_02', "INSERT INTO incidents VALUES ('incident-40')");
+    await run('verify');
+    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
+
+    await query('DIRECTORY', 'DELETE FROM _laravel_d1_record_placements');
+    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
+    assert.deepEqual(await query('DIRECTORY', 'SELECT * FROM _laravel_d1_record_placements'), []);
+
+    await query('DIRECTORY', "INSERT INTO _laravel_d1_record_placements VALUES ('incident_store', 'incident-40', 'DB_01')");
+    assert.equal((await app.find('incident-40')).status, 500);
+});
+
+test('verified point reads still find keys on available shards of an older deployment', async t => {
+    const { sharded } = await reportApps(t);
+    const env = await sharded.env();
+    await maintain(localQueries(env), env.D1_TABLE_SHARDS, 'verify');
+
+    await sharded.update(initial);
+
+    assert.deepEqual(await (await sharded.find('incident-40')).json(), { id: 'incident-40' });
+    assert.equal((await sharded.find('incident-45')).status, 500);
 });

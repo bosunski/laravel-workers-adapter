@@ -298,11 +298,7 @@ impl LogicalTable {
         };
         let shard = match operation {
             Operation::Find(key) => {
-                let shard = match self.directory.lookup(key).await.map_err(binding_error)? {
-                    Some(binding) => self.binding(&binding)?,
-                    None => self.locate_unmapped(key, stable_hash(key)).await?,
-                };
-                verified_owner(shard.query.database(), &shard.identity).await?;
+                let shard = self.find_target(key).await?;
                 // The column can default to NOCASE even with a BINARY key index.
                 statement.sql = statement.sql.replacen(" = ?", " COLLATE BINARY = ?", 1);
                 shard
@@ -409,6 +405,46 @@ impl LogicalTable {
             .ok_or_else(|| {
                 binding_error("The D1 binding for this record is not available in this deployment")
             })
+    }
+
+    async fn find_target(&self, key: &str) -> Result<&Shard, DatabaseError> {
+        let first = &self.shards[0];
+        let state = self
+            .directory
+            .verification(first.query.database())
+            .await
+            .map_err(binding_error)?;
+        let mut placement = self.directory.lookup(key).await.map_err(binding_error)?;
+        if let Some(state) = &state {
+            if verified_owner(first.query.database(), &first.identity).await? != state.owner {
+                return Err(binding_error("D1 verification owner changed"));
+            }
+            self.directory
+                .verify_owner(&state.owner)
+                .await
+                .map_err(binding_error)?;
+            // A verified row may predate hashing entirely. Recover its point
+            // lookup from the independent copy without changing either store.
+            let witness = state
+                .witness(first.query.database(), key)
+                .await
+                .map_err(binding_error)?;
+            if placement.is_some() && placement != witness {
+                return Err(binding_error(
+                    "D1 placement conflicts with its verification witness",
+                ));
+            }
+            placement = witness;
+        }
+        let shard = match placement {
+            Some(binding) => self.binding(&binding)?,
+            None => self.locate_unmapped(key, stable_hash(key)).await?,
+        };
+        let owner = verified_owner(shard.query.database(), &shard.identity).await?;
+        if state.is_some_and(|state| state.owner != owner) {
+            return Err(binding_error("D1 verification owner changed"));
+        }
+        Ok(shard)
     }
 
     // A missing placement can mean a legacy row, a new ID, or a stale directory.

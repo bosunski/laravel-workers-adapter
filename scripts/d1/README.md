@@ -79,3 +79,44 @@ Keep traffic stopped if physical keys conflict, a binding is unavailable or
 verification fails. Resolve duplicates from a trusted source. The tool never
 chooses between conflicting physical rows. Older writers and direct SQL can
 bypass these safeguards. D1 has no cross-database snapshot or commit.
+
+## Recovery and expansion
+
+Drain all traffic and take backups as for initial verification. Recover after
+**any** restore, direct mutation, missing or misplaced mapping, failed
+verification requiring data correction, schema change or expansion. Keep
+the original shard order. For expansion, publish and migrate the appended
+bindings through the adapter while traffic is stopped. A verified writer
+refuses the new layout until recovery finishes. If the publication or owner
+metadata is missing or inconsistent, restore trusted copies first. The tool
+does not invent identities, reassign databases or restore application data.
+
+1. Run `status` and `preflight` against the complete layout. A stale seal,
+   layout or schema reports `stale`. If no generation exists use
+   `unverified` as the generation argument.
+2. With the same target options, run `recover --generation GENERATION` once,
+   substituting the value from status. Recovery starts from the beginning
+   even when the previous generation reported ready. This replaces any
+   unfinished cursor and immediately invalidates the previous generation.
+3. On interruption, read `status` again. If the generation changed, use
+   `verify` to **resume** it. If unchanged, retry the original recovery.
+   A stale recovery command cannot reset a newer generation. Recheck
+   `ready` before restarting traffic.
+
+A complete physical scan takes precedence over stale directory entries and
+old reservations. Existing reservations without physical rows stay in place.
+Witness records are reused by key, so another run adds no per-generation
+copies. A duplicate physical ID blocks publication. Resolve it offline and
+start a new recovery after the correction.
+
+Neither `status` nor `verify` on an already ready generation rechecks every
+key. They can report ready after individual records disappear. Restoring both
+metadata databases to the same older point can hide a later write completely.
+Never use a matching pair of markers as permission to skip recovery after
+a restore. Only the operator can enforce this boundary.
+
+For verified layouts, a point lookup can use a surviving witness when a
+directory placement is missing, including on an older deployment that still
+has the database. Conflicting copies fail. Lookups never repair metadata.
+A key claimed in the directory but still awaiting its witness can also
+temporarily fail a lookup. Retry the original create or recover offline.

@@ -360,6 +360,31 @@ fn needs_verification() -> Error {
     Error::RustError("D1 placements require offline verification".into())
 }
 
+impl Verification {
+    pub(super) async fn witness(
+        &self,
+        first: &D1Database,
+        key: &str,
+    ) -> worker::Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct Witness {
+            binding: String,
+            generation: String,
+        }
+
+        let row = first
+            .prepare("SELECT binding, generation FROM _laravel_d1_witnesses WHERE record_key = ?1")
+            .bind(&[key.into()])?
+            .first::<Witness>(None)
+            .await?;
+        match row {
+            Some(witness) if witness.generation == self.generation => Ok(Some(witness.binding)),
+            Some(_) => Err(needs_verification()),
+            None => Ok(None),
+        }
+    }
+}
+
 impl Directory {
     pub(super) async fn verification(
         &self,
@@ -415,11 +440,7 @@ impl Directory {
     ) -> worker::Result<String> {
         // Never recreate a lost placement from the current hash. The witness
         // survives an independent rollback of the directory, even within an epoch.
-        let witness = first
-            .prepare("SELECT binding FROM _laravel_d1_witnesses WHERE record_key = ?1")
-            .bind(&[key.into()])?
-            .first::<String>(Some("binding"))
-            .await?;
+        let witness = state.witness(first, key).await?;
         let binding = witness.as_deref().unwrap_or(proposed);
         let claimed = self
             .database
