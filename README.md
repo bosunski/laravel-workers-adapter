@@ -13,7 +13,7 @@ Start in the root of a working Laravel Rust React Inertia starter with Rust 1.99
 (via rustup), Cargo, Node.js 24, and npm. Install the adapter with its console commands:
 
 ```sh
-cargo add laravel-workers --git https://github.com/bosunski/laravel-workers-adapter --tag v0.3.0 --features commands
+cargo add laravel-workers --git https://github.com/bosunski/laravel-workers-adapter --tag v0.4.0 --features commands
 ```
 
 In `src/main.rs`, register the command provider before `.run()`:
@@ -131,7 +131,7 @@ it with `worker_entry!(crate::configure(), views = "resources/templates")`.
 For a custom Vite frontend, install the plugin matching the adapter release:
 
 ```sh
-npm install --save-dev https://codeload.github.com/bosunski/laravel-workers-adapter/tar.gz/v0.3.0
+npm install --save-dev https://codeload.github.com/bosunski/laravel-workers-adapter/tar.gz/v0.4.0
 ```
 
 Replace the Inertia plugin in your Vite plugins list with `workersInertia()`
