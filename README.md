@@ -239,10 +239,12 @@ let page = Post::query()
   key. Laravel builds the cursor from the query's order.
 - A limited read fetches at most the requested number of models per shard,
   including Laravel's extra lookahead row for simple and cursor pages.
-  Deep offsets use repeated one-row probes of the sort columns and key.
-  Worker memory scales with page size and shard count, independent of the
-  offset. D1 can still scan or sort many rows per probe. Index the filter
-  and order columns and prefer cursors for long traversals.
+  For deep offsets the adapter samples the sort columns and key, skips
+  blocks of rows and reuses the other shards’ samples. It finishes with
+  at most 16 buffered sort tuples per shard, then loads the page.
+  Worker memory scales with page size and shard count, independent of
+  the offset. D1 can still scan or sort many rows per probe. Index the
+  filter and order columns and prefer cursors for long traversals.
 - Pages reject duplicate IDs among the rows merged for the page. A duplicate
   outside those candidates can inflate totals or shift page boundaries.
   After external writes or restores, use an unfiltered full read to check

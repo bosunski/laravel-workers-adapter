@@ -1,5 +1,3 @@
-use std::ops::Range;
-
 use futures_util::future::try_join_all;
 
 use super::{
@@ -11,8 +9,7 @@ impl Scan {
         &self,
         context: &ReadContext<'_>,
     ) -> Result<SqliteResponse, DatabaseError> {
-        let rows = self.batch(context, &self.statement.sql, None).await?;
-        Ok(rows.finish(None))
+        self.merge(context, None).await
     }
 
     pub(super) async fn page(
@@ -24,41 +21,84 @@ impl Scan {
         let mut offsets = vec![0; context.table.shards.len()];
         let mut remaining = window.offset;
         let mut limit = window.limit;
-        let shard_count = i64::try_from(context.table.shards.len()).map_err(binding_error)?;
+        let count = i64::try_from(offsets.len()).map_err(binding_error)?;
         while remaining > 0 && limit > 0 {
-            // At most (block - 1) rows per shard can precede the earliest
-            // boundary. Its rank is therefore <= remaining. Discard that
-            // shard's whole block, then repeat with the smaller offset.
-            let block = (remaining - 1) / shard_count + 1;
-            let probes = offsets
+            let step = ProbeStep::new(remaining, count);
+            let reads = offsets
                 .iter()
-                .map(|offset| offset + (block - 1))
-                .collect::<Vec<_>>();
-            let boundaries = self
-                .batch(context, boundary_sql, Some((&probes, 1)))
-                .await?;
-            let Some(first) = boundaries.earliest_shard() else {
-                // All shards are shorter than the block. Still issue LIMIT 0
-                // to resolve and validate the requested projection.
-                limit = 0;
-                break;
-            };
-            offsets[first] += block;
-            remaining -= block;
-        }
+                .enumerate()
+                .map(|(index, offset)| self.probe(context, boundary_sql, index, *offset, step));
+            let mut heads = try_join_all(reads).await?;
+            let terms = self.order_terms(&heads[0].result)?;
+            if heads
+                .iter()
+                .any(|head| head.result.columns != heads[0].result.columns)
+            {
+                return Err(binding_error("D1 shard result columns differ"));
+            }
 
-        let rows = self
-            .batch(context, &self.statement.sql, Some((&offsets, limit)))
-            .await?;
-        Ok(rows.finish(Some(limit)))
+            // At most (stride - 1) rows per shard can precede the earliest
+            // boundary. Until that bound reaches the remaining skip, discard
+            // its entire block and reuse all the other shards' boundaries.
+            while remaining > step.threshold {
+                let earliest = heads
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, head)| Some((i, head.result.rows.last()?)))
+                    .min_by(|(_, a), (_, b)| compare_rows(a, b, &terms));
+                let Some((index, _)) = earliest else {
+                    // Every shard has fewer rows than the stride. LIMIT 0
+                    // still resolves and validates the requested projection.
+                    limit = 0;
+                    break;
+                };
+                offsets[index] += step.stride;
+                remaining -= step.stride;
+                let head = &mut heads[index];
+                head.result.rows.pop();
+                if remaining > step.threshold && head.result.rows.is_empty() && !head.exhausted {
+                    let next = self
+                        .probe(context, boundary_sql, index, offsets[index], step)
+                        .await?;
+                    if next.result.columns != head.result.columns {
+                        return Err(binding_error("D1 shard result columns differ"));
+                    }
+                    *head = next;
+                }
+            }
+        }
+        self.merge(context, Some((&offsets, limit))).await
     }
 
-    async fn batch(
+    async fn probe(
         &self,
         context: &ReadContext<'_>,
-        sql: &str,
+        boundary_sql: &str,
+        index: usize,
+        offset: i64,
+        step: ProbeStep,
+    ) -> Result<Head, DatabaseError> {
+        let position = offset + (step.stride - 1);
+        let sql = format!("{boundary_sql} limit {} offset {position}", step.limit);
+        let mut result = context
+            .query(&context.table.shards[index], sql, &self.statement.bindings)
+            .await?;
+        Self::validate_keys(&result, &context.table.topology.key)?;
+        let terms = self.order_terms(&result)?;
+        // The metadata join need not preserve inner order. Pop the earliest
+        // tuple from the back without shifting the rest of the buffer.
+        result
+            .rows
+            .sort_unstable_by(|a, b| compare_rows(b, a, &terms));
+        let exhausted = i64::try_from(result.rows.len()).map_err(binding_error)? < step.limit;
+        Ok(Head { result, exhausted })
+    }
+
+    async fn merge(
+        &self,
+        context: &ReadContext<'_>,
         bounds: Option<(&[i64], i64)>,
-    ) -> Result<Batch, DatabaseError> {
+    ) -> Result<SqliteResponse, DatabaseError> {
         let reads = context
             .table
             .shards
@@ -66,70 +106,68 @@ impl Scan {
             .enumerate()
             .map(|(index, shard)| {
                 let sql = match bounds {
-                    Some((offsets, limit)) => {
-                        format!("{sql} limit {limit} offset {}", offsets[index])
-                    }
-                    None => sql.to_owned(),
+                    Some((offsets, limit)) => format!(
+                        "{} limit {limit} offset {}",
+                        self.statement.sql, offsets[index]
+                    ),
+                    None => self.statement.sql.clone(),
                 };
                 context.query(shard, sql, &self.statement.bindings)
             });
         let mut result = SqliteResponse::default();
-        let mut ranges = Vec::new();
-        for response in try_join_all(reads).await? {
-            if ranges.is_empty() {
+        for (index, response) in try_join_all(reads).await?.into_iter().enumerate() {
+            if index == 0 {
                 result.columns = response.columns;
             } else if result.columns != response.columns {
                 return Err(binding_error("D1 shard result columns differ"));
             }
-            let start = result.rows.len();
             result.rows.extend(response.rows);
-            ranges.push(start..result.rows.len());
         }
         Self::validate_keys(&result, &context.table.topology.key)?;
         let terms = self.order_terms(&result)?;
-        Ok(Batch {
-            result,
-            ranges,
-            terms,
-        })
-    }
-}
-
-// Before sorting, each shard owns one contiguous range of the response.
-// Use these ranges to identify the shard with the earliest boundary.
-struct Batch {
-    result: SqliteResponse,
-    ranges: Vec<Range<usize>>,
-    terms: Vec<(usize, bool)>,
-}
-
-impl Batch {
-    fn earliest_shard(&self) -> Option<usize> {
-        self.ranges
-            .iter()
-            .enumerate()
-            .filter(|(_, range)| !range.is_empty())
-            .min_by(|(_, a), (_, b)| {
-                compare_rows(
-                    &self.result.rows[a.start],
-                    &self.result.rows[b.start],
-                    &self.terms,
-                )
-            })
-            .map(|(index, _)| index)
-    }
-
-    fn finish(mut self, limit: Option<i64>) -> SqliteResponse {
-        if !self.terms.is_empty() {
-            self.result
+        if !terms.is_empty() {
+            result
                 .rows
-                .sort_unstable_by(|a, b| compare_rows(a, b, &self.terms));
+                .sort_unstable_by(|a, b| compare_rows(a, b, &terms));
         }
-        if let Some(limit) = limit {
-            self.result
+        if let Some((_, limit)) = bounds {
+            result
                 .rows
                 .truncate(usize::try_from(limit).unwrap_or(usize::MAX));
         }
-        self.result
+        Ok(result)
+    }
+}
+
+struct Head {
+    result: SqliteResponse,
+    exhausted: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ProbeStep {
+    stride: i64,
+    threshold: i64,
+    limit: i64,
+}
+
+impl ProbeStep {
+    fn new(remaining: i64, count: i64) -> Self {
+        // Deep skips halve the remaining offset per round. Finish the
+        // small tail with a bounded merge, even on very wide layouts.
+        let chunk = count.min(16);
+        if remaining <= count * chunk {
+            return Self {
+                stride: 1,
+                threshold: 0,
+                limit: remaining.min(chunk),
+            };
+        }
+        let stride = (remaining - 1) / (2 * count) + 1;
+        Self {
+            stride,
+            threshold: (stride - 1) * count,
+            limit: 1,
+        }
     }
 }

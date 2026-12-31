@@ -362,11 +362,43 @@ test('paginate(20) and deep filtered pages transfer bounded rows on 30,000 recor
     const boundaries = deep.queries.filter(query => query.sql.startsWith('select `incidents`.`priority`, `incidents`.`id` from'));
     assert.ok(boundaries.length > 0);
     for (const read of boundaries) {
-        assert.match(read.sql, / limit 1 offset [0-9]+$/);
-        assert.ok(read.rows <= 1);
+        assert.match(read.sql, / limit [1-3] offset [0-9]+$/);
+        assert.ok(read.rows <= 3);
     }
     assert.ok(deep.queries.length <= 90);
     assert.ok(deep.queries.reduce((sum, query) => sum + query.rows, 0) <= 90);
+});
+
+test('deep offset refills just the consumed shard across tied and empty partitions', async t => {
+    const apps = await reportApps(t);
+    const { ordinary, sharded } = apps;
+    await seedReports(apps, [0, 29999, 1]);
+    await sharded.update({ ...expanded, main: 'trace.mjs' });
+
+    for (const offset of [1, 80, 26000, 29998, 30000, 30001, '9223372036854775807']) {
+        const path = 'slice/' + offset;
+        const { data, queries } = await reportResponse(sharded, path);
+
+        assert.deepEqual(data, await reportResponse(ordinary, path));
+        assert.ok(queries.length <= 90, 'too many data calls at offset ' + offset);
+        assert.ok(queries.every(query => query.rows <= 3));
+    }
+});
+
+test('small offsets reuse a shard’s sorted tuples until its buffer empties', async t => {
+    const apps = await reportApps(t);
+    const { ordinary, sharded } = apps;
+    await seedReports(apps, [0, 80, 0]);
+    await sharded.update({ ...expanded, main: 'trace.mjs' });
+
+    const page = await reportResponse(sharded, 'page-20?page=2');
+
+    assert.deepEqual(page.data, await reportResponse(ordinary, 'page-20?page=2'));
+    const probes = page.queries.filter(query => query.sql.startsWith('select `incidents`.`priority`, `incidents`.`id` from'));
+    const perShard = Object.groupBy(probes, query => query.binding);
+    assert.ok(perShard.DB_02.length > perShard.DB_01.length);
+    assert.equal(perShard.DB_01.length, perShard.DB_03.length);
+    assert.ok(probes.length < 20);
 });
 
 test('simple and cursor pages push lookahead and cursor comparisons to every shard', async t => {
