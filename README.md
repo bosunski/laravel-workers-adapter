@@ -223,7 +223,7 @@ let page = Post::query()
     .await?;
 ```
 
-- `all()` and filtered reads buffer matches across shards. Select the key
+- `all()` and unbounded reads buffer matches across shards. Select the key
   and any sort columns. Supported filters include grouped comparisons,
   null checks, `IN`, ranges and text searches. Joins, grouping and arbitrary
   expressions are unsupported. Full reads reject duplicate matching IDs.
@@ -231,13 +231,23 @@ let page = Post::query()
   limit once. D1 still checks matching keys for invalid types. Counts and
   paginator totals include every physical match, so duplicate IDs introduced
   outside the adapter can inflate them. A scalar count cannot detect those
-  duplicates. Use an unfiltered full read to check uniqueness across shards
-  when the table fits in memory.
+  duplicates.
 - Ordering and pagination require default SQLite collations and numeric
   sort values within JavaScript's safe range. Limits and offsets apply
   globally. The key breaks ties and supplies a default page order. For
   `cursor_paginate()`, use a unique order of non-null columns including the
   key. Laravel builds the cursor from the query's order.
+- A limited read fetches at most the requested number of models per shard,
+  including Laravel's extra lookahead row for simple and cursor pages.
+  Deep offsets use repeated one-row probes of the sort columns and key.
+  Worker memory scales with page size and shard count, independent of the
+  offset. D1 can still scan or sort many rows per probe. Index the filter
+  and order columns and prefer cursors for long traversals.
+- Pages check each candidate ID against the other shards with batched
+  primary-key lookups. A single page cannot establish uniqueness for
+  unseen rows. To check a large, static table without loading it all at
+  once, traverse every unfiltered cursor page in primary-key order. Each
+  page rejects duplicates even if another copy lies outside its local limit.
 - Insert one explicit text ID at a time. Updates and deletes require one
   exact key equality and check all shards before writing once. Updates accept
   bound non-key assignments and abort on conflicts. Deletes retain existing

@@ -304,6 +304,178 @@ test('counts reject incomplete deployments', async t => {
     assert.equal((await sharded.get('/api/reports/counts')).status, 500);
 });
 
+async function seedReports({ ordinary, sharded }, sizes) {
+    const { DB } = await ordinary.env();
+    const env = await sharded.env();
+    await DB.prepare('DELETE FROM incidents').run();
+    const insert = `
+        WITH RECURSIVE seq(n) AS (
+            SELECT 1 WHERE ?1 > 0 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1
+        )
+        INSERT INTO incidents (id, title, priority)
+        SELECT printf('%06d-%d', n, ?2), nullif(n % 5, 0), 2 + n % 7 FROM seq
+    `;
+    for (const [index, binding] of expanded.vars.D1_TABLE_SHARDS.bindings.entries()) {
+        const db = env[binding];
+        await db.prepare('DELETE FROM incidents').run();
+        await db.prepare(insert).bind(sizes[index], index).run();
+        await DB.prepare(insert).bind(sizes[index], index).run();
+    }
+}
+
+function pageReads(queries, limit) {
+    const reads = queries.filter(query => query.sql.startsWith('select `incidents`.`id`, `incidents`.`title`'));
+    const bindings = expanded.vars.D1_TABLE_SHARDS.bindings;
+    assert.deepEqual(reads.map(query => query.binding).sort(), bindings);
+    for (const read of reads) {
+        assert.match(read.sql, / order by /);
+        assert.ok(read.sql.includes(' limit ' + limit + ' offset '));
+        assert.ok(read.rows <= limit);
+    }
+    return reads;
+}
+
+test('paginate(20) and deep filtered pages transfer bounded rows on 30,000 records', async t => {
+    const apps = await reportApps(t);
+    const { ordinary, sharded } = apps;
+    await seedReports(apps, [10000, 10000, 10000]);
+    await sharded.update({ ...expanded, main: 'trace.mjs' });
+
+    const first = await reportResponse(sharded, 'page-20');
+
+    assert.deepEqual(first.data, await reportResponse(ordinary, 'page-20'));
+    assert.equal(first.data.total, 30000);
+    assert.equal(first.queries.length, 9);
+    const checks = first.queries.filter(query => query.sql.startsWith('select 1 from'));
+    assert.equal(checks.length, 3);
+    for (const check of checks) {
+        assert.match(check.sql, /where `id` COLLATE BINARY in .* limit 1$/);
+        assert.equal(check.rows, 0);
+    }
+    for (const read of pageReads(first.queries, 20)) {
+        assert.equal(read.rows, 20);
+        assert.match(read.sql, /where `incidents`\.`priority` >= \? order by `incidents`\.`priority` desc, `incidents`\.`id` asc limit 20 offset 0$/);
+    }
+
+    const deep = await reportResponse(sharded, 'page?page=13001');
+
+    assert.deepEqual(deep.data, await reportResponse(ordinary, 'page?page=13001'));
+    assert.equal(deep.data.data.length, 2);
+    pageReads(deep.queries, 2);
+    const boundaries = deep.queries.filter(query => query.sql.startsWith('select `incidents`.`priority`, `incidents`.`id` from'));
+    assert.ok(boundaries.length > 0);
+    for (const read of boundaries) {
+        assert.match(read.sql, / limit 1 offset [0-9]+$/);
+        assert.ok(read.rows <= 1);
+    }
+    assert.ok(deep.queries.length <= 90);
+    assert.ok(deep.queries.reduce((sum, query) => sum + query.rows, 0) <= 90);
+});
+
+test('simple and cursor pages push lookahead and cursor comparisons to every shard', async t => {
+    const apps = await reportApps(t);
+    const { ordinary, sharded } = apps;
+    await seedReports(apps, [30, 30, 30]);
+    await sharded.update({ ...expanded, main: 'trace.mjs' });
+
+    const simple = await reportResponse(sharded, 'simple');
+    const first = await reportResponse(sharded, 'cursor');
+
+    assert.deepEqual(simple.data, await reportResponse(ordinary, 'simple'));
+    assert.deepEqual(first.data, await reportResponse(ordinary, 'cursor'));
+    for (const page of [simple, first]) {
+        assert.equal(page.queries.length, 6);
+        for (const read of pageReads(page.queries, 3)) {
+            assert.equal(read.rows, 3);
+            assert.ok(read.sql.endsWith('limit 3 offset 0'));
+        }
+    }
+
+    const path = 'cursor?cursor=' + encodeURIComponent(first.data.next_cursor);
+    const next = await reportResponse(sharded, path);
+
+    assert.deepEqual(next.data, await reportResponse(ordinary, path));
+    assert.equal(next.queries.length, 6);
+    for (const read of pageReads(next.queries, 3)) {
+        assert.match(read.sql, /priority` < \? or .*priority` = \? and .*id` COLLATE BINARY > \?/);
+    }
+});
+
+test('mixed ordering with nulls and ties survives skew, empty shards and offsets past the end', async t => {
+    const apps = await reportApps(t);
+    const { ordinary, sharded } = apps;
+    await seedReports(apps, [0, 503, 7]);
+
+    for (const offset of [1, 50, 100, 103, 210, 505, 509, 510, 999, 4294967296]) {
+        const path = 'slice/' + offset;
+        const rows = await reportResponse(sharded, path);
+
+        assert.deepEqual(rows, await reportResponse(ordinary, path));
+    }
+});
+
+test('bounded reads reject a duplicate candidate outside the other shard’s filter', async t => {
+    const { sharded } = await reportApps(t);
+    const { DB_03 } = await sharded.env();
+    await DB_03.prepare("INSERT INTO incidents (id, priority) VALUES ('incident-40', 0)").run();
+
+    assert.equal((await sharded.get('/api/reports/page-20')).status, 500);
+});
+
+test('a later duplicate hidden by a local page limit still invalidates the first page', async t => {
+    const apps = await reportApps(t);
+    const { sharded } = apps;
+    await seedReports(apps, [30, 30, 30]);
+    const { DB_03 } = await sharded.env();
+    await DB_03.prepare("INSERT INTO incidents (id, priority) VALUES ('000006-0', 2)").run();
+
+    assert.equal((await sharded.get('/api/reports/page')).status, 500);
+});
+
+test('a key cursor checks for duplicates beyond the first batch of candidates', async t => {
+    const apps = await reportApps(t);
+    const { sharded } = apps;
+    await seedReports(apps, [12, 12, 12]);
+    const { DB_03 } = await sharded.env();
+    await DB_03.prepare("INSERT INTO incidents (id) VALUES ('000004-0')").run();
+
+    const first = await reportResponse(sharded, 'key-cursor');
+    assert.deepEqual(first.data.map(row => row.id), ['000001-0', '000001-1']);
+
+    const path = '/api/reports/key-cursor?cursor=' + encodeURIComponent(first.next_cursor);
+    assert.equal((await sharded.get(path)).status, 500);
+});
+
+test('a deep page rejects schema drift on an empty shard', async t => {
+    const apps = await reportApps(t);
+    const { sharded } = apps;
+    await seedReports(apps, [40, 40, 0]);
+    assert.equal((await reportResponse(sharded, 'slice/60')).length, 3);
+
+    const { DB_03 } = await sharded.env();
+    await DB_03.prepare('ALTER TABLE incidents ADD COLUMN detail TEXT').run();
+
+    assert.equal((await sharded.get('/api/reports/slice/60')).status, 500);
+});
+
+test('an invalid key in a boundary probe aborts the page', async t => {
+    const apps = await reportApps(t);
+    const { sharded } = apps;
+    await seedReports(apps, [0, 0, 0]);
+    const { DB_02 } = await sharded.env();
+    await DB_02.prepare("INSERT INTO incidents (id) VALUES (x'ABCD')").run();
+
+    assert.equal((await sharded.get('/api/reports/slice/1')).status, 500);
+});
+
+test('an unsafe numeric order value in a boundary probe aborts the page', async t => {
+    const { sharded } = await reportApps(t);
+    const { DB_02 } = await sharded.env();
+    await DB_02.prepare("INSERT INTO incidents (id, priority) VALUES ('unsafe', 9007199254740992)").run();
+
+    assert.equal((await sharded.get('/api/reports/slice/1')).status, 500);
+});
+
 test('filtered global pagination matches all Laravel page metadata and splits ties across pages', async t => {
     const { ordinary, sharded } = await reportApps(t);
     const expected = [[reports[4], reports[1]], [reports[3], reports[2]], [reports[0]], []];

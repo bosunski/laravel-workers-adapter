@@ -237,6 +237,28 @@ async fn report_page() -> laravel::Result<Json<laravel::pagination::Paginator<Re
     Ok(Json(page))
 }
 
+async fn report_page_20() -> laravel::Result<Json<laravel::pagination::Paginator<Report>>> {
+    let page = Report::query()
+        .filter(Report::priority.ge(2))
+        .order_by(Report::priority.desc())
+        .order_by(Report::id.asc())
+        .paginate(20)
+        .await?;
+    Ok(Json(page))
+}
+
+async fn report_slice(Path(offset): Path<u64>) -> laravel::Result<Json<Vec<Report>>> {
+    let rows = Report::query()
+        .order_by(Report::title.asc())
+        .order_by(Report::priority.desc())
+        .order_by(Report::id.asc())
+        .limit(3)
+        .offset(offset)
+        .get()
+        .await?;
+    Ok(Json(rows))
+}
+
 async fn simple_page() -> laravel::Result<Json<laravel::pagination::SimplePaginator<Report>>> {
     let page = Report::query()
         .order_by(Report::id.desc())
@@ -253,6 +275,15 @@ async fn cursor_page() -> laravel::Result<Json<laravel::pagination::CursorPagina
         .cursor_paginate(2)
         .await?;
     Ok(Json(page))
+}
+
+async fn key_cursor() -> laravel::Result<Json<laravel::pagination::CursorPaginator<Report>>> {
+    Ok(Json(
+        Report::query()
+            .order_by(Report::id.asc())
+            .cursor_paginate(2)
+            .await?,
+    ))
 }
 
 async fn default_page() -> laravel::Result<Json<laravel::pagination::Paginator<Report>>> {
@@ -374,9 +405,12 @@ fn configure() -> ApplicationBuilder {
                 router.get("/reports/counts", report_counts);
                 router.get("/reports/window-counts", window_counts);
                 router.get("/reports/page", report_page);
+                router.get("/reports/page-20", report_page_20);
+                router.get("/reports/slice/{offset}", report_slice);
                 router.get("/reports/simple", simple_page);
                 router.get("/reports/default-page", default_page);
                 router.get("/reports/cursor", cursor_page);
+                router.get("/reports/key-cursor", key_cursor);
                 router.get("/reports/window", report_window);
                 router.post("/reports/update/{id}", update_report);
                 router.post("/reports/update-selected/{id}", update_selected);

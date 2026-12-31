@@ -1,15 +1,25 @@
+mod rows;
+
 use std::{cmp::Ordering, collections::BTreeSet};
 
 use super::{
-    DatabaseError, SqliteCell, SqliteResponse, SqliteStatement, Topology, binding_error,
-    column_name,
+    DatabaseError, LogicalTable, SqliteCell, SqliteResponse, SqliteStatement, Topology,
+    binding_error, column_name,
 };
 
 pub(super) struct Scan {
-    pub(super) statement: SqliteStatement,
+    statement: SqliteStatement,
     order: Vec<Order>,
-    pub(super) count: bool,
-    window: Option<Window>,
+    operation: Read,
+}
+
+enum Read {
+    All,
+    Count(Option<Window>),
+    Page {
+        window: Window,
+        boundary_sql: String,
+    },
 }
 
 struct Window {
@@ -31,12 +41,6 @@ impl Window {
         };
         Some(Self { offset, limit })
     }
-
-    fn apply(&self, rows: &mut Vec<Vec<SqliteCell>>) {
-        let offset = usize::try_from(self.offset).unwrap_or(usize::MAX);
-        rows.drain(..offset.min(rows.len()));
-        rows.truncate(usize::try_from(self.limit).unwrap_or(usize::MAX));
-    }
 }
 
 // SQLite accepts signed 64-bit bounds, including on 32-bit Wasm.
@@ -54,7 +58,7 @@ struct Order {
 
 impl Scan {
     pub(super) fn validate_schema(&self, schema: &str) -> Result<(), DatabaseError> {
-        if self.order.is_empty() && self.window.is_none() {
+        if self.order.is_empty() && matches!(self.operation, Read::All | Read::Count(None)) {
             return Ok(());
         }
         // D1 returns values but no column collation. Never silently apply
@@ -70,11 +74,18 @@ impl Scan {
         Ok(())
     }
 
-    pub(super) fn finish(
-        &self,
-        result: &mut SqliteResponse,
-        model_key: &str,
-    ) -> Result<(), DatabaseError> {
+    pub(super) async fn read(&self, table: &LogicalTable) -> Result<SqliteResponse, DatabaseError> {
+        match &self.operation {
+            Read::All => self.all_rows(table).await,
+            Read::Page {
+                window,
+                boundary_sql,
+            } => self.page(table, window, boundary_sql).await,
+            Read::Count(window) => self.count_rows(&table.shards, window.as_ref()).await,
+        }
+    }
+
+    fn validate_keys(result: &SqliteResponse, model_key: &str) -> Result<usize, DatabaseError> {
         let key = result
             .columns
             .iter()
@@ -90,18 +101,13 @@ impl Scan {
             }
         }
 
-        if !self.order.is_empty() || self.window.is_some() {
-            self.sort(result, key)?;
-        }
-        if let Some(window) = &self.window {
-            window.apply(&mut result.rows);
-        }
-        Ok(())
+        Ok(key)
     }
 
-    pub(super) async fn count_rows(
+    async fn count_rows(
         &self,
         shards: &[super::Shard],
+        window: Option<&Window>,
     ) -> Result<SqliteResponse, DatabaseError> {
         let mut total = 0i64;
         for shard in shards {
@@ -117,7 +123,7 @@ impl Scan {
                 .filter(|_| *count >= 0)
                 .ok_or_else(|| binding_error("D1 count out of range"))?;
         }
-        if let Some(window) = &self.window {
+        if let Some(window) = window {
             total = (total - window.offset).clamp(0, window.limit);
         }
         Ok(SqliteResponse {
@@ -127,7 +133,7 @@ impl Scan {
         })
     }
 
-    fn sort(&self, result: &mut SqliteResponse, key: usize) -> Result<(), DatabaseError> {
+    fn order_terms(&self, result: &SqliteResponse) -> Result<Vec<(usize, bool)>, DatabaseError> {
         let mut terms = Vec::new();
         for order in &self.order {
             let index = result
@@ -136,9 +142,6 @@ impl Scan {
                 .position(|name| name.eq_ignore_ascii_case(&order.column))
                 .ok_or_else(|| binding_error("Sharded D1 ordering requires selected columns"))?;
             terms.push((index, order.descending));
-        }
-        if !terms.iter().any(|(index, _)| *index == key) {
-            terms.push((key, false));
         }
 
         for row in &result.rows {
@@ -156,17 +159,18 @@ impl Scan {
                 }
             }
         }
-        result.rows.sort_unstable_by(|left, right| {
-            for &(index, descending) in &terms {
-                let order = compare(&left[index], &right[index]);
-                if !order.is_eq() {
-                    return if descending { order.reverse() } else { order };
-                }
-            }
-            Ordering::Equal
-        });
-        Ok(())
+        Ok(terms)
     }
+}
+
+fn compare_rows(left: &[SqliteCell], right: &[SqliteCell], terms: &[(usize, bool)]) -> Ordering {
+    for &(index, descending) in terms {
+        let order = compare(&left[index], &right[index]);
+        if !order.is_eq() {
+            return if descending { order.reverse() } else { order };
+        }
+    }
+    Ordering::Equal
 }
 
 // SQLite compares storage classes in NULL, numeric, text, blob order.
@@ -213,7 +217,7 @@ fn order_by(input: &str, prefix: &str) -> Option<Vec<Order>> {
 // Recognize the builder's model or table projection and bound predicates.
 // D1 evaluates the expression, including SQLite's precedence and NULL handling.
 pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Option<Scan> {
-    let source = format!(" from `{}`", topology.table);
+    let mut source = format!(" from `{}`", topology.table);
     // Laravel wraps a limited count in a derived table. Unwrap only
     // this exact builder shape and apply its window once, after merging.
     let limited_count = statement
@@ -252,32 +256,15 @@ pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Opt
         }
     }
 
-    let (tail, order) = match tail.split_once(" order by ") {
+    let (tail, mut order) = match tail.split_once(" order by ") {
         Some((tail, terms)) if !scalar => (tail, order_by(terms, &prefix)?),
         Some(_) => return None,
         None => (tail, Vec::new()),
     };
-    let count = scalar || limited_count.is_some();
-    let mut sql = if count {
-        // Ordering does not affect cardinality. Still resolve every sort column
-        // and reject unsafe numbers, as the equivalent ordered read would.
-        let mut invalid = format!("typeof({prefix}`{}`) <> 'text'", topology.key);
-        for term in &order {
-            let field = format!("{prefix}`{}`", term.column);
-            invalid.push_str(&format!(
-                " or (typeof({field}) in ('integer', 'real') and ({field} <= -9007199254740992 or {field} >= 9007199254740992))"
-            ));
-        }
-        format!(
-            "select count(*) as `aggregate`, count(case when {invalid} then 1 end) as `invalid`{source}"
-        )
-    } else {
-        format!("select {fields}{source}")
-    };
     if !tail.is_empty() {
         let predicate = tail.strip_prefix(" where ")?;
-        sql.push_str(" where ");
-        sql.push_str(&filter(
+        source.push_str(" where ");
+        source.push_str(&filter(
             predicate,
             &prefix,
             &topology.key,
@@ -286,15 +273,84 @@ pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Opt
     } else if !statement.bindings.is_empty() {
         return None;
     }
+    let (sql, operation) = if scalar || limited_count.is_some() {
+        (
+            count_sql(&prefix, &topology.key, &source, &order),
+            Read::Count(window),
+        )
+    } else if let Some(window) = window {
+        append_key_order(&mut order, &topology.key);
+        page_sql(&prefix, fields, &source, &order, window)
+    } else {
+        if !order.is_empty() {
+            append_key_order(&mut order, &topology.key);
+        }
+        (format!("select {fields}{source}"), Read::All)
+    };
     Some(Scan {
         statement: SqliteStatement {
             sql,
             bindings: statement.bindings,
         },
         order,
-        count,
-        window,
+        operation,
     })
+}
+
+fn append_key_order(order: &mut Vec<Order>, key: &str) {
+    if !order
+        .iter()
+        .any(|term| term.column.eq_ignore_ascii_case(key))
+    {
+        order.push(Order {
+            column: key.to_owned(),
+            descending: false,
+        });
+    }
+}
+
+fn count_sql(prefix: &str, key: &str, source: &str, order: &[Order]) -> String {
+    // Ordering does not affect cardinality. Still resolve every sort column
+    // and reject unsafe numbers, as the equivalent ordered read would.
+    let mut invalid = format!("typeof({prefix}`{key}`) <> 'text'");
+    for term in order {
+        let field = format!("{prefix}`{}`", term.column);
+        invalid.push_str(&format!(
+            " or (typeof({field}) in ('integer', 'real') and \
+             ({field} <= -9007199254740992 or {field} >= 9007199254740992))"
+        ));
+    }
+    format!(
+        "select count(*) as `aggregate`, count(case when {invalid} then 1 end) as `invalid`{source}"
+    )
+}
+
+fn page_sql(
+    prefix: &str,
+    fields: &str,
+    source: &str,
+    order: &[Order],
+    window: Window,
+) -> (String, Read) {
+    // Use the same qualified columns and directions for boundary probes,
+    // shard limits and the final merge, including the key tie-breaker.
+    let mut columns = Vec::new();
+    let mut terms = Vec::new();
+    for term in order {
+        let field = format!("{prefix}`{}`", term.column);
+        let direction = if term.descending { "desc" } else { "asc" };
+        terms.push(format!("{field} {direction}"));
+        columns.push(field);
+    }
+    let ordered = format!("{source} order by {}", terms.join(", "));
+    let boundary_sql = format!("select {}{ordered}", columns.join(", "));
+    (
+        format!("select {fields}{ordered}"),
+        Read::Page {
+            window,
+            boundary_sql,
+        },
+    )
 }
 
 fn filter(mut input: &str, prefix: &str, key: &str, mut bindings: &[SqliteCell]) -> Option<String> {
