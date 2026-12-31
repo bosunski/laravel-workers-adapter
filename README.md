@@ -250,8 +250,10 @@ let page = Post::query()
   After external writes or restores, use an unfiltered full read to check
   all IDs on a static table that fits in memory. A cursor walk can miss
   equal keys on opposite sides of a page boundary.
-- Insert one explicit text ID at a time. Inserts check every published
-  shard before reserving the ID in the directory. Concurrent inserts use
+- Insert one explicit text ID at a time. Unverified layouts check every
+  published shard. After offline verification, a warm insert uses a fixed
+  number of D1 calls to check publication, reserve the placement, confirm
+  its independent witness and write on one shard. Concurrent inserts use
   the same placement and the local primary key rejects conflicts.
   Updates and deletes require one
   exact key equality and check all shards before writing once. Updates accept
@@ -271,6 +273,9 @@ Use [the placement maintenance guide](scripts/d1/README.md) to check existing
 rows, backfill the directory and establish an independent copy of each
 placement on the first shard. This offline operation requires a complete
 published layout and drained writers. It works with the same model APIs.
+Verified keys are limited to 128 KiB of UTF-8. Recover before resuming
+traffic after expansion, restores, schema changes or writes outside the
+adapter. Cold initialization still visits each configured shard.
 
 ### Durable Objects with HTTP and RPC
 

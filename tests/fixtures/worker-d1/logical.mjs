@@ -275,9 +275,9 @@ test('D1 counters cover every execution method and isolate concurrent requests',
     }
 });
 
-function largeLayout() {
+function largeLayout(size = 100) {
     const config = measuredConfig(structuredClone(expanded));
-    for (let n = 4; n <= 100; n++) {
+    for (let n = 4; n <= size; n++) {
         const binding = 'DB_' + String(n).padStart(2, '0');
         config.d1_databases.push({ binding, database_name: 'fixture-' + n, database_id: crypto.randomUUID() });
         config.vars.D1_TABLE_SHARDS.bindings.push(binding);
@@ -2043,7 +2043,7 @@ for (const [label, body, message] of [
 }
 
 test('100-shard verification fills 30000 placements within a bounded API budget', { timeout: 90000 }, async t => {
-    const { sharded } = await hundredShards(t);
+    const { ordinary, sharded } = await hundredShards(t);
     const env = await sharded.env();
     const query = localQueries(env);
     let calls = 0;
@@ -2059,6 +2059,19 @@ test('100-shard verification fills 30000 placements within a bounded API budget'
     assert.ok(calls <= 1150, 'verification used ' + calls + ' queries');
     assert.deepEqual(await query('DIRECTORY', 'SELECT count(*) AS total FROM _laravel_d1_record_placements'), [{ total: 30000 }]);
     assert.deepEqual(await query('DB_01', 'SELECT count(*) AS total FROM _laravel_d1_witnesses'), [{ total: 30000 }]);
+
+    const before = await sharded.get('/api/reports/counts');
+    assert.equal(before.status, 200);
+    assert.deepEqual((await before.json()).data, await reportResponse(ordinary, 'counts'));
+    await measuredInsert(sharded, '000001', 500);
+    const fresh = await measuredInsert(sharded, 'new-key', 200);
+    assert.deepEqual(fresh.data, await (await ordinary.insert('new-key')).json());
+
+    const after = await sharded.get('/api/reports/counts');
+    assert.equal(after.status, 200);
+    const counts = (await after.json()).data;
+    assert.equal(counts[0], 30001);
+    assert.deepEqual(counts, await reportResponse(ordinary, 'counts'));
 });
 
 test('verification preflight reports unsupported key sizes without blocking legacy writes', async t => {
@@ -2233,3 +2246,113 @@ test('verified point reads still find keys on available shards of an older deplo
     assert.deepEqual(await (await sharded.find('incident-40')).json(), { id: 'incident-40' });
     assert.equal((await sharded.find('incident-45')).status, 500);
 });
+
+async function measuredInsert(app, id, status, interrupt) {
+    const headers = new Headers();
+    if (interrupt) {
+        headers.set('x-test-interrupt', interrupt);
+    }
+    const response = await app.post('/api/incidents/' + id, { headers });
+    assert.equal(response.status, status);
+    const result = await response.json();
+    assertBudget(result, id, 13, 13);
+    return result;
+}
+
+for (const [size, config] of [[2, measuredConfig(initial)], [10, largeLayout(10)], [100, largeLayout()]]) {
+    test('verified create budget and single D1 parity on ' + size + ' shards', { timeout: 90000 }, async t => {
+        const single = partitionsOnly();
+        single.vars.TEST_SINGLE_DATABASE = '1';
+        const ordinary = await start(t, single);
+        const app = await start(t, config);
+        assert.equal((await app.get('/api/incidents')).status, 200);
+        const env = await app.env();
+        const ready = await maintain(localQueries(env), env.D1_TABLE_SHARDS, 'verify');
+        assert.equal(ready.phase, 'ready');
+
+        await app.update(revision(config, 1));
+        const cold = await app.insert('cold');
+        assert.equal(cold.status, 200);
+        const measured = await cold.json();
+        assertBudget(measured, 'restart', 750, 1200);
+        assert.deepEqual(measured.data, await (await ordinary.insert('cold')).json());
+
+        const fresh = await measuredInsert(app, 'fresh', 200);
+        assert.deepEqual(fresh.data, await (await ordinary.insert('fresh')).json());
+        const duplicate = await measuredInsert(app, 'fresh', 500);
+        assert.equal((await ordinary.insert('fresh')).status, 500);
+        t.diagnostic(`${size} shards used ${callCount(measured)} cold, ${callCount(fresh)} fresh and ${callCount(duplicate)} duplicate calls`);
+
+        const current = await app.env();
+        for (const [stage, witnesses] of [['placement', 0], ['witness', 1]]) {
+            const failed = await measuredInsert(app, stage, 500, stage);
+            assert.equal(failed.interrupted, true);
+            const directory = current.DIRECTORY.prepare('SELECT binding FROM _laravel_d1_record_placements WHERE record_key = ?').bind(stage);
+            const witness = current.DB_01.prepare('SELECT binding FROM _laravel_d1_witnesses WHERE record_key = ?').bind(stage);
+            const claim = await directory.raw();
+            assert.equal(claim.length, 1);
+            assert.equal((await witness.raw()).length, witnesses);
+
+            const retry = await measuredInsert(app, stage, 200);
+            assert.deepEqual(retry.data, await (await ordinary.insert(stage)).json());
+            assert.deepEqual(await directory.raw(), claim);
+            assert.deepEqual(await witness.raw(), claim);
+        }
+
+        const unknown = await measuredInsert(app, 'physical', 500, 'physical');
+        assert.equal(unknown.interrupted, true);
+        await measuredInsert(app, 'physical', 500);
+        assert.equal((await ordinary.insert('physical')).status, 200);
+
+        const responses = await Promise.all(Array.from({ length: 12 }, () => app.insert('concurrent')));
+        assert.deepEqual(responses.map(response => response.status).sort(), [200, ...Array(11).fill(500)]);
+        for (const response of responses) {
+            assertBudget(await response.json(), 'concurrent', 13, 13);
+        }
+        assert.equal((await ordinary.insert('concurrent')).status, 200);
+
+        const rows = await app.get('/api/incidents');
+        assert.equal(rows.status, 200);
+        assert.deepEqual((await rows.json()).data.map(row => row.id).sort(), (await allIncidents(ordinary)).map(row => row.id));
+        assert.deepEqual(await current.DIRECTORY.prepare('SELECT count(*) FROM _laravel_d1_record_placements').raw(), [[6]]);
+        assert.deepEqual(await current.DB_01.prepare('SELECT count(*) FROM _laravel_d1_witnesses').raw(), [[6]]);
+    });
+}
+
+for (const [reason, binding, sql] of [
+    ['lost placement', 'DIRECTORY', 'DELETE FROM _laravel_d1_record_placements'],
+    ['conflicting placement', 'DIRECTORY', "UPDATE _laravel_d1_record_placements SET binding = 'DB_01'"],
+    ['lost witness', 'DB_01', 'DELETE FROM _laravel_d1_witnesses'],
+    ['stale witness', 'DB_01', "UPDATE _laravel_d1_witnesses SET generation = 'stale'"],
+]) {
+    test('verified create cannot duplicate a non-hash key after ' + reason, async t => {
+        const { app, env, query, run } = await verificationFixture(t);
+        await query('DB_02', "INSERT INTO incidents VALUES ('incident-40')");
+        await run('verify');
+
+        await query(binding, sql);
+        assert.equal((await app.insert('incident-40')).status, 500);
+
+        assert.deepEqual(await ids(env.DB_01), []);
+        assert.deepEqual(await ids(env.DB_02), [['incident-40']]);
+    });
+}
+
+for (const [reason, binding, sql] of [
+    ['stale seal', 'DB_01', 'UPDATE _laravel_d1_placement_seal SET ready = 0'],
+    ['wrong identity', 'DB_02', "UPDATE _laravel_d1_identity SET identity = 'other'"],
+    ['wrong owner', 'DB_02', "UPDATE _laravel_d1_owner SET owner = 'other'"],
+    ['target schema drift', 'DB_02', 'ALTER TABLE incidents ADD COLUMN unexpected TEXT'],
+    ['changed publication', 'DIRECTORY', 'DELETE FROM _laravel_d1_table_topologies'],
+]) {
+    test('verified create refuses a warm ' + reason, async t => {
+        const { app, env, query, run } = await verificationFixture(t);
+        await run('verify');
+
+        await query(binding, sql);
+        assert.equal((await app.insert('incident-41')).status, 500);
+
+        assert.deepEqual(await ids(env.DB_01), []);
+        assert.deepEqual(await ids(env.DB_02), []);
+    });
+}

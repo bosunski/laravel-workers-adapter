@@ -120,3 +120,24 @@ directory placement is missing, including on an older deployment that still
 has the database. Conflicting copies fail. Lookups never repair metadata.
 A key claimed in the directory but still awaiting its witness can also
 temporarily fail a lookup. Retry the original create or recover offline.
+
+## Verified inserts
+
+The directory claims a key atomically. A conditional upsert on the first
+shard confirms the same destination before the application insert. Retrying
+after either reservation reuses that destination. A lost acknowledgement
+after the physical write can mean the row already exists. The retry then
+gets a duplicate-key error. Use the normal model lookup to check the result.
+
+The release fixture budgets 13 D1 calls and 13 statements for warm creates,
+duplicates and retries across 2, 10 and 100 shards. The counters include
+metadata operations and failures. A batch counts as one call and each
+statement inside it counts separately. A cold 100-shard restart has a
+separate budget of 750 calls and 1,200 statements. These are local regression
+limits, not latency or service guarantees.
+
+Warm requests still compare the complete layout metadata, which grows with
+the shard count. They recheck the first shard and destination without
+inspecting unrelated physical databases for drift. The directory and first
+shard are shared write bottlenecks. The adapter assumes exclusive ownership
+of writes and cannot detect a new out-of-band row on an unrelated shard.

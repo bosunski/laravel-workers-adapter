@@ -5,6 +5,11 @@ import FixtureWorker from './build/worker/shim.mjs';
 // owns counters, including when another request runs on the same isolate.
 const databases = new WeakMap();
 const measurements = new AsyncLocalStorage();
+const acknowledgements = new Map([
+    ['placement', 'INSERT INTO _laravel_d1_record_placements'],
+    ['witness', 'INSERT INTO _laravel_d1_witnesses'],
+    ['physical', 'insert or abort into `incidents`'],
+]);
 
 function record(method, statements = 1) {
     const stats = measurements.getStore();
@@ -34,6 +39,10 @@ function statementProxy(statement, sql, binding) {
                 return async (...args) => {
                     const stats = record(property);
                     const result = await target[property](...args);
+                    if (stats.interrupt && sql.startsWith(stats.interrupt)) {
+                        stats.interrupted = true;
+                        throw new Error('Simulated lost D1 acknowledgement');
+                    }
                     if (stats.queries && property === 'raw' && sql.includes(' from `incidents`')) {
                         const rows = result.length - Number(Boolean(args[0]?.columnNames));
                         const payload = sql.match(/FROM \((select .*?)\) AS data\) AS payload/s);
@@ -87,6 +96,10 @@ export default {
             calls: { first: 0, all: 0, raw: 0, run: 0, batch: 0, exec: 0 },
             statements: 0,
         };
+        const interruption = request.headers.get('x-test-interrupt');
+        if (interruption) {
+            stats.interrupt = acknowledgements.get(interruption);
+        }
         if (env.TEST_TRACE_SQL) {
             stats.queries = [];
         }
@@ -111,7 +124,7 @@ export default {
 
             const response = await new FixtureWorker(ctx, bindings).fetch(request);
             if (!response.ok) {
-                return response;
+                return Response.json(stats, { status: response.status });
             }
             return Response.json({ data: await response.json(), ...stats });
         });

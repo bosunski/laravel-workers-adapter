@@ -27,21 +27,22 @@ impl LogicalTable {
             if key.len() > 128 * 1024 {
                 return Err(binding_error("Verified D1 keys cannot exceed 128 KiB"));
             }
+        } else {
+            // Without a completed audit, an ID can live anywhere, including
+            // outside its hash history. Only verified layouts can skip this.
+            for shard in &self.shards {
+                let (claim, present) = self.probe_key(shard, key).await?;
+                if claim != owner {
+                    return Err(binding_error("D1 shards have different owners"));
+                }
+                if present {
+                    return Err(binding_error("D1 key already exists"));
+                }
+            }
+
+            self.verify_layout().await?;
         }
 
-        // Placements can outlive a delete or be lost on restore. Check every
-        // physical key before claiming an ID, even outside its hash history.
-        for shard in &self.shards {
-            let (claim, present) = self.probe_key(shard, key).await?;
-            if claim != owner {
-                return Err(binding_error("D1 shards have different owners"));
-            }
-            if present {
-                return Err(binding_error("D1 key already exists"));
-            }
-        }
-
-        self.verify_layout().await?;
         // A retained placement wins over the current hash. Concurrent inserts
         // converge on this reservation and the local primary key decides the winner.
         let target = &self.shards[stable_hash(key) % self.shards.len()];
