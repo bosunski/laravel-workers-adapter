@@ -6,12 +6,16 @@ const buckets = 16_384;
 const namespace = 'buckets-v1:incident_store';
 const encoder = new TextEncoder();
 
-export function bucket(id) {
+export function hashKey(id) {
     let hash = 0x811c9dc5;
     for (const byte of encoder.encode(id)) {
         hash = Math.imul(hash ^ byte, 0x01000193);
     }
-    return (hash >>> 0) % buckets;
+    return hash >>> 0;
+}
+
+export function bucket(id) {
+    return hashKey(id) % buckets;
 }
 
 async function metadata(query, binding) {

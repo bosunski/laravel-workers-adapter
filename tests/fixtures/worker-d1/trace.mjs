@@ -8,6 +8,7 @@ const measurements = new AsyncLocalStorage();
 const acknowledgements = new Map([
     ['placement', 'INSERT INTO _laravel_d1_record_placements'],
     ['witness', 'INSERT INTO _laravel_d1_witnesses'],
+    ['single', 'insert into `incidents`'],
     ['physical', 'insert or abort into `incidents`'],
 ]);
 
@@ -38,7 +39,11 @@ function statementProxy(statement, sql, binding, params = []) {
             if (['first', 'all', 'raw', 'run'].includes(property)) {
                 return async (...args) => {
                     const stats = record(property);
-                    if (stats.writes && /^(insert or abort into|update or abort|delete from) `incidents`/.test(sql)) {
+                    if (stats.unavailable === binding) {
+                        stats.failed = binding;
+                        throw new Error('Simulated unavailable D1 shard');
+                    }
+                    if (stats.writes && /^\s*(insert|update|delete|replace)\b/i.test(sql)) {
                         stats.writes.push({ binding, sql, params });
                     }
                     const result = await target[property](...args);
@@ -99,6 +104,10 @@ export default {
             calls: { first: 0, all: 0, raw: 0, run: 0, batch: 0, exec: 0 },
             statements: 0,
         };
+        const unavailable = request.headers.get('x-test-unavailable');
+        if (unavailable) {
+            stats.unavailable = unavailable;
+        }
         const interruption = request.headers.get('x-test-interrupt');
         if (interruption) {
             stats.interrupt = acknowledgements.get(interruption);

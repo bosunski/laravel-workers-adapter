@@ -1,0 +1,104 @@
+# Fixed buckets and verified placements on 100 D1 shards
+
+For this fixture, a warm keyed update or delete fell from 312 D1 calls
+to 11 with fixed buckets. The change helps workloads with frequent keyed
+mutations. Reads still depend on shared metadata, and global queries still
+need every shard. The verified directory keeps existing placements through
+expansion without moving the data.
+
+## Reproduce locally
+
+Use the repository toolchain, Node 24.22.3, worker-build 0.9.0 and Wrangler
+4.170.0 on PATH. From the repository root, run
+
+```sh
+cd tests/fixtures/worker-d1
+worker-build --release
+node --test-name-pattern='compare fixed' logical.mjs "$(command -v wrangler)"
+```
+
+The test uses temporary local workerd databases. It seeds the same 30,000
+six-digit IDs, nullable titles and tied priorities in each layout, using
+the respective initial hash for each sharded import. It verifies the
+directory, restarts the Workers and runs the same Laravel handlers.
+Temporary CRUD keys are deleted before the bulk reads. The test compares
+whole responses, sorting unordered IDs, and repeats reads and an update
+on a moved key after expansion.
+
+## D1 calls per request
+
+One local run counted every `first`, `all`, `raw`, `run`, `batch` and
+`exec` call, including metadata and migration checks. The command also
+prints counts by method and SQL statement totals. One batch counts as
+one call. The single D1 fixture constructs its migration runner for each
+request, so these numbers include that overhead.
+
+| Operation | Single | Verified | Buckets |
+| --- | ---: | ---: | ---: |
+| Fresh setup and empty full read | 6 | 1,225 | 1,527 |
+| First create after restart | 4 | 727 | 824 |
+| Warm create or duplicate attempt | 4 | 13 | 10 |
+| Find existing ID | 4 | 9 | 11 |
+| Find missing ID | 4 | 11 | 11 |
+| Table update or delete by ID | 4 | 312 | 11 |
+| Repeat delete, zero affected | 4 | 312 | 12 |
+| Find and update model | 5 | 320 | 21 |
+| Find, delete and look up again | 6 | 328 | 31 |
+| All IDs or ordered reports | 4 | 306 | 308 |
+| Four counts | 7 | 421 | 429 |
+| Table, simple or cursor page (2 rows) | 4 | 106 | 108 |
+| Paginate 20, first page | 5 | 211 | 215 |
+| Paginate 20, offset 26,000 | 5 | 1,156 | 1,160 |
+| Paginate 20, offset 29,980 | 5 | 1,319 | 1,324 |
+
+The measured warm bucket create issued nine reads and one insert on the
+target, with no central write. A lost acknowledgement after insertion
+produced a failed request in all three modes. Retrying failed on the
+duplicate and a lookup found the original ID. With an unrelated shard
+unavailable, the directory update failed during validation. The bucket
+update succeeded. This does not cover loss of the owner, first shard or
+directory.
+
+These local counts depend on the keys, physical distribution and query
+shape. They do not measure production latency, throughput, contention,
+billed rows or the feasibility of a full read under Worker memory limits.
+Check the [D1 limits](https://developers.cloudflare.com/d1/platform/limits/)
+before choosing a layout. Even this dataset needs over 1,000 calls for
+some pages.
+
+## Storage and expansion
+
+After seeding, the local `size_after` totals were 1,744,896 bytes on
+single D1, 8,642,560 with verified placements and 6,193,152 with buckets.
+Sharded totals include the directory and all 100 active data databases.
+These are allocated database sizes, including schemas, indexes and page
+slack. The different distribution of records also affects page counts.
+
+Verification added 2,932,736 bytes to the directory layout, taking the
+directory itself from 40,960 to 1,146,880 bytes and the first shard from
+61,440 to 1,888,256. This includes 30,000 placements and 30,000 witnesses.
+The bucket directory stayed at 40,960 bytes with no placements. Bucket
+metadata adds a table per shard even on an empty layout.
+
+| Local step | Verified | Buckets |
+| --- | ---: | ---: |
+| Initial preflight and verification | 205 + 1,089 | No audit |
+| Boot 101 bindings with no model query | 724 | 823 |
+| Offline expansion work | 1 + 266 + 1,097 | 1,933 |
+| Existing records relocated | 0 | 306 |
+| Keyed update after expansion | 315 | 11 |
+
+The verified path appends an empty database, adds the fixture columns
+and index in one batch, runs preflight and recovers the indexes. The
+bucket path provisions its target during maintenance, before the new
+Worker boots. The last 162 buckets moved. Planning, copying, exact
+verification, cleanup and activation took 1,922 individual calls and
+11 batches, or 2,239 SQL statements. The local snapshot plan occupied
+1,429,070 bytes as JSON. It scales with record count and requires a
+drained maintenance window. Neither path here converts an existing
+placement directory to buckets.
+
+Counts exclude seeding, storage measurements and independent assertions
+against the physical databases. The maintenance totals include the checks
+performed by each operator. Local bindings do not model remote maintenance
+API quotas or deployment time.

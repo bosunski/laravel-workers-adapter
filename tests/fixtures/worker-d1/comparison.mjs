@@ -1,0 +1,207 @@
+import assert from 'node:assert/strict';
+import { maintain } from '../../../scripts/d1/placements.mjs';
+import { bucket, hashKey, planMove, resumeMove } from './buckets.mjs';
+
+const rows = Array.from({ length: 30_000 }, (_, i) => ({
+    id: String(i).padStart(6, '0'),
+    title: i % 4 === 0 ? null : 'report-' + i % 17,
+    priority: 2 + i % 11,
+}));
+const columns = [
+    'ALTER TABLE incidents ADD COLUMN title TEXT',
+    'ALTER TABLE incidents ADD COLUMN priority INTEGER NOT NULL DEFAULT 0',
+    'CREATE INDEX by_priority ON incidents(priority DESC, id ASC)',
+];
+
+async function seed(db, records) {
+    const insert = db.prepare(`INSERT INTO incidents
+        SELECT value ->> '$.id', value ->> '$.title', value ->> '$.priority' FROM json_each(?)`);
+    const statements = columns.map(sql => db.prepare(sql));
+    for (let start = 0; start < records.length; start += 400) {
+        statements.push(insert.bind(JSON.stringify(records.slice(start, start + 400))));
+    }
+    await db.batch(statements);
+}
+
+async function seedShards(env, hash) {
+    const groups = Object.groupBy(rows, row => hash(row.id) % 100);
+    for (const [index, binding] of env.D1_TABLE_SHARDS.bindings.entries()) {
+        await seed(env[binding], groups[index]);
+    }
+}
+
+async function allocation(env) {
+    const sizes = [];
+    for (const binding of ['DIRECTORY', ...env.D1_TABLE_SHARDS.bindings]) {
+        const result = await env[binding].prepare('SELECT 1').all();
+        assert.ok(result.meta.size_after > 0);
+        sizes.push(result.meta.size_after);
+    }
+    return { directory: sizes[0], first: sizes[1], bytes: sizes.reduce((sum, size) => sum + size, 0) };
+}
+
+function measuredAccess(access) {
+    const counts = { all: 0, batch: 0, statements: 0 };
+    return {
+        counts,
+        query(...args) {
+            counts.all++;
+            counts.statements++;
+            return access.query(...args);
+        },
+        batch(binding, statements) {
+            counts.batch++;
+            counts.statements += statements.length;
+            return access.batch(binding, statements);
+        },
+    };
+}
+
+function calls(stats) {
+    return Object.values(stats.calls).reduce((sum, number) => sum + number, 0);
+}
+
+async function measure(t, label, request, status = 200) {
+    const response = await request;
+    assert.equal(response.status, status, label + ' ' + response.status);
+    const stats = await response.json();
+    assert.ok(calls(stats) > 0 && stats.statements >= calls(stats), label);
+    t.diagnostic(label + ' ' + JSON.stringify({ ...stats.calls, total: calls(stats), statements: stats.statements }));
+    return stats;
+}
+
+async function audit(t, env, access, action, generation) {
+    const topology = env.D1_TABLE_SHARDS;
+    const preflight = measuredAccess(access);
+    const compatible = await maintain(preflight.query, topology, 'preflight', 10000);
+    assert.equal(compatible.phase, 'compatible');
+    const meter = measuredAccess(access);
+    const ready = await maintain(meter.query, topology, action, 10000, generation);
+    assert.equal(ready.phase, 'ready');
+    t.diagnostic(action + ' ' + JSON.stringify({ preflight: preflight.counts, audit: meter.counts }));
+    return ready.generation;
+}
+
+async function expandLayouts(t, directory, buckets, moveAccess, generation) {
+    await directory.expand();
+    // Boot and migrate without running a model query before recovery.
+    await measure(t, 'directory boot 101', directory.get('/api/no-such-route'), 404);
+    const env = await directory.env();
+    await env.DB_101.batch(columns.map(sql => env.DB_101.prepare(sql)));
+    await audit(t, env, moveAccess(env), 'recover', generation);
+    assert.deepEqual(await env.DB_101.prepare('SELECT count(*) FROM incidents').raw(), [[0]]);
+
+    const access = measuredAccess(moveAccess(await buckets.env()));
+    const plan = await planMove(access.query, 'DB_101');
+    assert.equal(await resumeMove(access, plan), 'active');
+    t.diagnostic('bucket move ' + JSON.stringify({ ...access.counts, planBytes: Buffer.byteLength(JSON.stringify(plan)) }));
+    await buckets.expand();
+    await measure(t, 'bucket boot 101', buckets.get('/api/no-such-route'), 404);
+    const current = await buckets.env();
+    const moved = rows.filter(row => bucket(row.id) >= 16_384 - Math.floor(16_384 / 101));
+    assert.deepEqual(await current.DB_101.prepare('SELECT id FROM incidents ORDER BY id').raw(),
+        moved.map(row => [row.id]));
+    t.diagnostic('moved ' + moved.length + ' records');
+    return moved[0].id;
+}
+
+export async function compareLayouts(t, single, directory, buckets, moveAccess) {
+    const apps = { single, directory, buckets };
+    async function compare(label, request, status = 200) {
+        const results = {};
+        for (const [name, app] of Object.entries(apps)) {
+            results[name] = await measure(t, label + ' ' + name, request(app), status);
+        }
+        assert.deepEqual(results.directory.data, results.single.data, label);
+        assert.deepEqual(results.buckets.data, results.single.data, label);
+        return results;
+    }
+
+    await compare('fresh setup', app => app.get('/api/incidents'));
+    const ordinary = await single.env();
+    const verified = await directory.env();
+    const fixed = await buckets.env();
+    await seed(ordinary.DB, rows);
+    await seedShards(verified, hashKey);
+    await seedShards(fixed, bucket);
+
+    const before = await allocation(verified);
+    const generation = await audit(t, verified, moveAccess(verified), 'verify');
+    const singleSize = await ordinary.DB.prepare('SELECT 1').all();
+    t.diagnostic('allocated ' + JSON.stringify({
+        single: singleSize.meta.size_after,
+        before,
+        verified: await allocation(verified),
+        buckets: await allocation(fixed),
+    }));
+    assert.deepEqual(await verified.DIRECTORY.prepare('SELECT count(*) FROM _laravel_d1_record_placements').raw(), [[30000]]);
+    assert.deepEqual(await verified.DB_01.prepare('SELECT count(*) FROM _laravel_d1_witnesses').raw(), [[30000]]);
+    assert.deepEqual(await fixed.DIRECTORY.prepare('SELECT count(*) FROM _laravel_d1_record_placements').raw(), [[0]]);
+
+    for (const app of Object.values(apps)) {
+        await app.restart();
+    }
+    const cold = await compare('restart create', app => app.insert('cold'));
+    assert.deepEqual(cold.single.data, { id: 'cold' });
+    const warm = await compare('warm create', app => app.insert('warm'));
+    assert.deepEqual(warm.single.data, { id: 'warm' });
+    assert.ok(calls(warm.buckets) <= 10);
+    assert.equal(warm.buckets.calls.batch + warm.buckets.calls.exec, 0);
+    assert.deepEqual(warm.buckets.writes.map(write => write.binding), ['DB_85']);
+    await compare('duplicate', app => app.insert('warm'), 500);
+    const find = await compare('find', app => app.find('warm'));
+    assert.deepEqual(find.single.data, { id: 'warm' });
+    const missing = await compare('absent', app => app.find('absent'));
+    assert.equal(missing.single.data, null);
+
+    const changed = await compare('keyed update', app => app.post('/api/reports/update-table/warm'));
+    assert.equal(changed.single.data, 1);
+    assert.ok(calls(changed.buckets) <= 11);
+    const model = await compare('model update', app => app.post('/api/reports/update/cold'));
+    assert.deepEqual(model.single.data, { id: 'cold', title: 'resolved', priority: 7 });
+
+    const unavailable = { headers: { 'x-test-unavailable': 'DB_99' } };
+    const path = '/api/reports/update-table/warm';
+    const unaffected = await measure(t, 'outage single', single.post(path, unavailable));
+    assert.equal(unaffected.data, 1);
+    const failed = await measure(t, 'outage directory', directory.post(path, unavailable), 500);
+    assert.equal(failed.failed, 'DB_99');
+    const local = await measure(t, 'outage buckets', buckets.post(path, unavailable));
+    assert.equal(local.data, 1);
+
+    const deleted = await compare('keyed delete', app => app.post('/api/reports/delete-table/warm'));
+    assert.equal(deleted.single.data, 1);
+    assert.ok(calls(deleted.buckets) <= 11);
+    const repeated = await compare('delete retry', app => app.post('/api/reports/delete-table/warm'));
+    assert.equal(repeated.single.data, 0);
+    const removed = await compare('model delete', app => app.post('/api/reports/delete/cold'));
+    assert.equal(removed.single.data, null);
+
+    for (const [name, stage] of [['single', 'single'], ['directory', 'physical'], ['buckets', 'physical']]) {
+        const request = apps[name].post('/api/incidents/ack', { headers: { 'x-test-interrupt': stage } });
+        const lost = await measure(t, 'lost acknowledgement ' + name, request, 500);
+        assert.equal(lost.interrupted, true);
+    }
+    await compare('create retry', app => app.insert('ack'), 500);
+    const recovered = await compare('read after retry', app => app.find('ack'));
+    assert.deepEqual(recovered.single.data, { id: 'ack' });
+    await compare('cleanup', app => app.post('/api/reports/delete-table/ack'));
+
+    const all = await compare('ordered 30k', app => app.get('/api/reports/ordered'));
+    assert.equal(all.single.data.length, 30000);
+    for (const [name, app] of Object.entries(apps)) {
+        const result = await measure(t, 'all ' + name, app.get('/api/incidents'));
+        assert.deepEqual(result.data.map(row => row.id).sort(), rows.map(row => row.id));
+    }
+    for (const query of ['counts', 'table-page', 'simple', 'cursor', 'page-20', 'page-20?page=1301', 'page-20?page=1500']) {
+        await compare(query, app => app.get('/api/reports/' + query));
+    }
+
+    const moved = await expandLayouts(t, directory, buckets, moveAccess, generation);
+    const found = await compare('expanded find', app => app.find(moved));
+    assert.deepEqual(found.single.data, { id: moved });
+    const updated = await compare('expanded update', app => app.post('/api/reports/update-table/' + moved));
+    assert.equal(updated.single.data, 1);
+    await compare('expanded 30k', app => app.get('/api/reports/ordered'));
+    await compare('expanded page', app => app.get('/api/reports/page-20'));
+}

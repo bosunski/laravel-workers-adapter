@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { localQueries, remoteQueries } from '../../../scripts/d1-placements.mjs';
 import { maintain } from '../../../scripts/d1/placements.mjs';
 import { planMove, resumeMove } from './buckets.mjs';
+import { compareLayouts } from './comparison.mjs';
 
 const { createTestHarness, getPlatformProxy } = createRequire(realpathSync(process.argv[2]))('wrangler');
 const origin = 'https://shards.example';
@@ -2664,4 +2665,28 @@ test('bucket expansion fences physical statements prepared by an old Worker', as
     }
     assert.deepEqual(await ids(env.DB_02), []);
     assert.deepEqual(await ids(env.DB_03), [['retry']]);
+});
+
+test('compare fixed buckets with verified placements and single D1 on 100 shards', { timeout: 180000 }, async t => {
+    const single = measuredConfig(partitionsOnly());
+    single.vars.TEST_SINGLE_DATABASE = '1';
+    const directory = largeLayout(101);
+    directory.vars.D1_TABLE_SHARDS.bindings.pop();
+    const buckets = bucketConfig(directory);
+    buckets.vars.TEST_TRACE_WRITES = '1';
+
+    async function fixture(config) {
+        const app = await start(t, config);
+        return {
+            ...app,
+            restart: () => app.update(revision(config, 1)),
+            expand() {
+                const next = revision(config, 2);
+                next.vars.D1_TABLE_SHARDS.bindings.push('DB_101');
+                return app.update(next);
+            },
+        };
+    }
+
+    await compareLayouts(t, await fixture(single), await fixture(directory), await fixture(buckets), moveAccess);
 });

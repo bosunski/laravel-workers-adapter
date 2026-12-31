@@ -314,6 +314,8 @@ exclusive access throughout. It scans every row and holds the entire
 snapshot in the local process. Text with embedded NULs, unsafe integer
 priorities, additional tables and triggers are outside the fixture scope.
 There is no remote migration command or HTTP maintenance route.
+See the [100-shard workerd comparison](tests/fixtures/worker-d1/COMPARISON.md)
+for reproducible call counts, storage measurements and expansion costs.
 
 ### Durable Objects with HTTP and RPC
 
