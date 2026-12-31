@@ -61,12 +61,13 @@ function calls(stats) {
     return Object.values(stats.calls).reduce((sum, number) => sum + number, 0);
 }
 
-async function measure(t, label, request, status = 200) {
+async function measure(t, label, request, status = 200, uncovered = 0) {
     const response = await request;
     assert.equal(response.status, status, label + ' ' + response.status);
     const stats = await response.json();
+    assert.equal(stats.rows.covered + uncovered, stats.statements, label + ' metadata coverage');
     assert.ok(calls(stats) > 0 && stats.statements >= calls(stats), label);
-    t.diagnostic(label + ' ' + JSON.stringify({ ...stats.calls, total: calls(stats), statements: stats.statements }));
+    t.diagnostic(label + ' ' + JSON.stringify({ ...stats.calls, ...stats.rows, total: calls(stats), statements: stats.statements }));
     return stats;
 }
 
@@ -107,10 +108,10 @@ async function expandLayouts(t, directory, buckets, moveAccess, generation) {
 
 export async function compareLayouts(t, single, directory, buckets, moveAccess) {
     const apps = { single, directory, buckets };
-    async function compare(label, request, status = 200) {
+    async function compare(label, request, status = 200, uncovered = 0) {
         const results = {};
         for (const [name, app] of Object.entries(apps)) {
-            results[name] = await measure(t, label + ' ' + name, request(app), status);
+            results[name] = await measure(t, label + ' ' + name, request(app), status, uncovered);
         }
         assert.deepEqual(results.directory.data, results.single.data, label);
         assert.deepEqual(results.buckets.data, results.single.data, label);
@@ -148,7 +149,7 @@ export async function compareLayouts(t, single, directory, buckets, moveAccess) 
     assert.ok(calls(warm.buckets) <= 10);
     assert.equal(warm.buckets.calls.batch + warm.buckets.calls.exec, 0);
     assert.deepEqual(warm.buckets.writes.map(write => write.binding), ['DB_85']);
-    await compare('duplicate', app => app.insert('warm'), 500);
+    await compare('duplicate', app => app.insert('warm'), 500, 1);
     const find = await compare('find', app => app.find('warm'));
     assert.deepEqual(find.single.data, { id: 'warm' });
     const missing = await compare('absent', app => app.find('absent'));
@@ -164,7 +165,7 @@ export async function compareLayouts(t, single, directory, buckets, moveAccess) 
     const path = '/api/reports/update-table/warm';
     const unaffected = await measure(t, 'outage single', single.post(path, unavailable));
     assert.equal(unaffected.data, 1);
-    const failed = await measure(t, 'outage directory', directory.post(path, unavailable), 500);
+    const failed = await measure(t, 'outage directory', directory.post(path, unavailable), 500, 1);
     assert.equal(failed.failed, 'DB_99');
     const local = await measure(t, 'outage buckets', buckets.post(path, unavailable));
     assert.equal(local.data, 1);
@@ -182,7 +183,7 @@ export async function compareLayouts(t, single, directory, buckets, moveAccess) 
         const lost = await measure(t, 'lost acknowledgement ' + name, request, 500);
         assert.equal(lost.interrupted, true);
     }
-    await compare('create retry', app => app.insert('ack'), 500);
+    await compare('create retry', app => app.insert('ack'), 500, 1);
     const recovered = await compare('read after retry', app => app.find('ack'));
     assert.deepEqual(recovered.single.data, { id: 'ack' });
     await compare('cleanup', app => app.post('/api/reports/delete-table/ack'));
@@ -193,8 +194,38 @@ export async function compareLayouts(t, single, directory, buckets, moveAccess) 
         const result = await measure(t, 'all ' + name, app.get('/api/incidents'));
         assert.deepEqual(result.data.map(row => row.id).sort(), rows.map(row => row.id));
     }
-    for (const query of ['counts', 'table-page', 'simple', 'cursor', 'page-20', 'page-20?page=1301', 'page-20?page=1500']) {
-        await compare(query, app => app.get('/api/reports/' + query));
+    async function checkRead(query, budget) {
+        const results = await compare(query, app => app.get('/api/reports/' + query));
+        for (const stats of [results.directory, results.buckets]) {
+            assert.equal(stats.rows.written, 0);
+            assert.ok(stats.rows.read > 0 && stats.rows.read <= budget, query + ' read ' + stats.rows.read);
+        }
+    }
+
+    await checkRead('counts', 81000);
+    await checkRead('table-page', 4000);
+    await checkRead('simple', 4000);
+    await checkRead('cursor', 4000);
+    await checkRead('page-20', 42000);
+    await checkRead('page-20?page=1301', 140000);
+    await checkRead('page-20?page=1500', 140000);
+
+    // A single tie spans every shard. Keep this setup outside request meters.
+    const databases = [(await single.env()).DB];
+    for (const app of [directory, buckets]) {
+        const env = await app.env();
+        databases.push(...env.D1_TABLE_SHARDS.bindings.map(binding => env[binding]));
+    }
+    for (const db of databases) {
+        await db.prepare('UPDATE incidents SET priority = 2').run();
+    }
+    const tied = await compare('tied offset 26000', app => app.get('/api/reports/page-20?page=1301'));
+    for (const stats of [tied.directory, tied.buckets]) {
+        assert.equal(stats.rows.written, 0);
+        assert.ok(stats.rows.read > 0 && stats.rows.read <= 140000);
+    }
+    for (const db of databases) {
+        await db.prepare('UPDATE incidents SET priority = 2 + CAST(id AS INTEGER) % 11').run();
     }
 
     const moved = await expandLayouts(t, directory, buckets, moveAccess, generation);

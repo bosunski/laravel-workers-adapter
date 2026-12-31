@@ -12,6 +12,38 @@ const acknowledgements = new Map([
     ['physical', 'insert or abort into `incidents`'],
 ]);
 
+// Local comparison only. Miniflare discards metadata when returning first()
+// and raw(). Inspect the underlying response once per statement, including
+// batch entries, without issuing a second query or changing the payload.
+const observed = new WeakSet();
+
+function observeRows(db) {
+    const prototype = Object.getPrototypeOf(db.withSession());
+    if (observed.has(prototype)) {
+        return;
+    }
+    const send = prototype._send;
+    if (typeof send !== 'function') {
+        throw new Error('Unsupported local D1 client');
+    }
+    prototype._send = async function (...args) {
+        const response = await send.apply(this, args);
+        const stats = measurements.getStore();
+        if (stats?.rows) {
+            for (const result of [response].flat()) {
+                const meta = result.meta;
+                if (Number.isSafeInteger(meta?.rows_read) && Number.isSafeInteger(meta.rows_written)) {
+                    stats.rows.read += meta.rows_read;
+                    stats.rows.written += meta.rows_written;
+                    stats.rows.covered++;
+                }
+            }
+        }
+        return response;
+    };
+    observed.add(prototype);
+}
+
 function record(method, statements = 1) {
     const stats = measurements.getStore();
     if (!stats) {
@@ -104,6 +136,10 @@ export default {
             calls: { first: 0, all: 0, raw: 0, run: 0, batch: 0, exec: 0 },
             statements: 0,
         };
+        if (env.TEST_ROW_STATS) {
+            observeRows(env.DB);
+            stats.rows = { read: 0, written: 0, covered: 0 };
+        }
         const unavailable = request.headers.get('x-test-unavailable');
         if (unavailable) {
             stats.unavailable = unavailable;

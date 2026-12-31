@@ -102,3 +102,34 @@ Counts exclude seeding, storage measurements and independent assertions
 against the physical databases. The maintenance totals include the checks
 performed by each operator. Local bindings do not model remote maintenance
 API quotas or deployment time.
+
+## Rows read on 100 shards
+
+Read costs include metadata and the exact count inside each paginator.
+The baseline is the original bucket comparison (`32de63f`) with the same
+measurement code. Both runs used the index on `(priority DESC, id ASC)`.
+Each request below wrote zero rows. Calls stayed the same in both runs.
+
+| Request | Single | Verified before → after | Buckets before → after | Verified / bucket calls |
+| --- | ---: | ---: | ---: | ---: |
+| Four exact counts | 68,195 | 81,783 → 78,535 | 82,967 → 79,331 | 421 / 429 |
+| Cursor page | 15 | 4,255 → 3,043 | 4,551 → 3,242 | 106 / 108 |
+| Paginate 20 | 30,032 | 44,404 → 38,980 | 44,996 → 39,378 | 211 / 215 |
+| Offset 26,000 | 56,032 | 331,099 → 116,655 | 334,264 → 118,897 | 1,156 / 1,160 |
+| Offset 29,980 | 60,012 | 407,016 → 121,177 | 410,789 → 123,444 | 1,319 / 1,324 |
+| Offset 26,000, one shared priority | 56,032 | 331,116 → 116,730 | 336,102 → 119,217 | 1,157 / 1,165 |
+
+The guard checks the table and triggers together and compares the schema
+in SQLite. Counts still examine matching keys. For a single comparison on
+an integer sort value with an ascending ID tie-breaker, the next probe
+seeks past the last skipped pair using two disjoint ranges. This avoids
+walking long ties repeatedly. Other shapes and oversized statements use
+absolute offsets. Without a suitable index both ranges may require scans.
+
+The local trace observes the pinned Miniflare client's internal response
+because `raw()` and `first()` omit [D1 result metadata](https://developers.cloudflare.com/d1/worker-api/return-object/).
+The comparison checks the number of results with metadata against the
+statement count. A failed duplicate statement and a simulated unavailable
+binding each leave one uncovered statement on those requests. Do not
+interpret their partial totals as complete costs. Local counters are
+useful for comparing query plans and cannot establish a hosted bill.

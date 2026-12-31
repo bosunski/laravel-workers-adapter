@@ -249,17 +249,17 @@ async fn prepare_shards(
 }
 
 // Routing hashes the exact text bytes. SQLite must enforce the same equality.
-const SCHEMA_SQL: &str = "SELECT tbl.sql AS definition FROM sqlite_schema AS tbl
+const SCHEMA_SQL: &str = "SELECT tbl.sql AS definition FROM (
+                 SELECT max(sql) AS sql FROM sqlite_schema
+                 WHERE tbl_name = ?1 COLLATE NOCASE AND type IN ('table', 'trigger')
+                 HAVING count(*) = 1 AND max(type) = 'table'
+             ) AS tbl
              JOIN pragma_table_info(?1) AS column_info
              JOIN pragma_index_list(?1) AS idx ON idx.origin = 'pk'
              JOIN pragma_index_xinfo(idx.name) AS part ON part.cid = column_info.cid
-             WHERE tbl.type = 'table' AND tbl.name = ?1 COLLATE NOCASE
-               AND column_info.pk = 1 AND column_info.name = ?2
+             WHERE column_info.pk = 1 AND column_info.name = ?2
                AND upper(column_info.type) IN ('TEXT', 'VARCHAR') AND part.coll = 'BINARY'
-               AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk > 1)
-               AND NOT EXISTS (
-                   SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE
-               )";
+               AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk > 1)";
 
 async fn validated_schema(database: &D1Database, topology: &Topology) -> worker::Result<String> {
     let schema = database

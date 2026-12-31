@@ -2676,6 +2676,7 @@ test('compare fixed buckets with verified placements and single D1 on 100 shards
     buckets.vars.TEST_TRACE_WRITES = '1';
 
     async function fixture(config) {
+        config.vars.TEST_ROW_STATS = '1';
         const app = await start(t, config);
         return {
             ...app,

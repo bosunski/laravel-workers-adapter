@@ -73,13 +73,13 @@ impl<'a> ReadContext<'a> {
             .map_err(binding_error)?;
         scan.validate_schema(&anchor.definition)?;
 
-        // Leave room for two extra columns and five parameters. Fall back
+        // Leave room for one extra column and six parameters. Fall back
         // to independent validation near D1's limits, including SELECT *.
         // Reserve 2 KB of the 100 KB statement limit for the guard and bounds.
         let oversized_probe = matches!(&scan.operation, Read::Page { boundary_sql, .. } if boundary_sql.len() > 98_000);
-        if anchor.width > 98
-            || scan.order.len() > 98
-            || scan.statement.bindings.len() > 95
+        if anchor.width > 99
+            || scan.order.len() > 99
+            || scan.statement.bindings.len() > 94
             || scan.statement.sql.len() > 98_000
             || oversized_probe
         {
@@ -112,13 +112,12 @@ impl<'a> ReadContext<'a> {
                 .await;
         };
 
-        // Keep D1's positional headers and blob values. The window runs over
-        // the limited result, transmitting the definition only once. The last
-        // column distinguishes an empty LEFT JOIN from a row with a NULL key.
+        // Match the exact definition before the LEFT JOIN. A missing guard
+        // returns no row; an empty payload still returns one NULL sentinel.
         let generation = self.table.generation_predicate();
         let sql = format!(
-            "SELECT CASE WHEN row_number() OVER () = 1 THEN guard.definition END, payload.*
-             FROM ({VERIFIED_SHARD} AND owner COLLATE BINARY = ?5{generation}) CROSS JOIN ({SCHEMA_SQL}) AS guard
+            "SELECT payload.* FROM ({VERIFIED_SHARD} AND owner COLLATE BINARY = ?5{generation})
+             CROSS JOIN (SELECT 1 FROM ({SCHEMA_SQL}) WHERE definition = ?6) AS guard
              LEFT JOIN (SELECT data.*, 1 AS present FROM ({sql}) AS data) AS payload ON 1"
         );
         let mut bindings = vec![
@@ -127,21 +126,18 @@ impl<'a> ReadContext<'a> {
             SqliteCell::Text(shard.identity.binding.clone()),
             SqliteCell::Text(shard.identity.identity.clone()),
             SqliteCell::Text(anchor.owner.clone()),
+            SqliteCell::Text(anchor.definition.clone()),
         ];
         bindings.extend_from_slice(values);
         let mut result = shard.query.query(SqliteStatement { sql, bindings }).await?;
-        let Some(SqliteCell::Text(schema)) = result.rows.first().and_then(|row| row.first()) else {
+        if result.rows.is_empty() {
             return Err(binding_error("Invalid D1 shard identity, owner or schema"));
-        };
-        if schema != &anchor.definition {
-            return Err(binding_error("D1 shard table definitions differ"));
         }
         let width = result.columns.len();
-        if width < 3 || result.rows.iter().any(|row| row.len() != width) {
+        if width < 2 || result.rows.iter().any(|row| row.len() != width) {
             return Err(binding_error("Invalid guarded D1 result"));
         }
         result.columns.pop();
-        result.columns.remove(0);
         if result.rows.len() == 1 && matches!(result.rows[0].last(), Some(SqliteCell::Null)) {
             result.rows.clear();
         }
@@ -149,7 +145,6 @@ impl<'a> ReadContext<'a> {
             if !matches!(row.pop(), Some(SqliteCell::Integer(1))) {
                 return Err(binding_error("Invalid guarded D1 row"));
             }
-            row.remove(0);
         }
         Ok(result)
     }
