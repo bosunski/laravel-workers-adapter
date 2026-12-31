@@ -218,7 +218,7 @@ version = "0.1.0"
 [dependencies]
 # Shared application dependency.
 serde = "1"
-laravel-rust = { version = "0.3", default-features = false, features = ["database-postgres","inertia"] }
+laravel-rust = { version = "0.7", default-features = false, features = ["database-postgres","inertia"] }
 laravel-workers = { git = "https://example.com/adapter", features = ["commands"] }
 alloc = { package = "mimalloc", version = "0.1" }
 runtime = { package = "tokio", version = "1", features = ["full"] }

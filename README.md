@@ -2,10 +2,25 @@
 
 > [!WARNING]
 > This is an experimental, independent integration for Laravel Rust. It
-> supports Laravel Rust `0.3.0`. Setup pins the Workers framework fork for the native and Wasm builds.
+> supports Laravel Rust `0.7.0`. Setup pins the Workers framework fork for the native and Wasm builds.
 
 Run an existing Laravel Rust app on Cloudflare Workers with the same routes, models,
 and schema migrations you use on a native server. See the [compatibility tenets](COMPATIBILITY.md).
+
+## Upgrading from Laravel Rust 0.3
+
+Applications staying on Laravel Rust 0.3 can keep [adapter v0.4.0](https://github.com/bosunski/laravel-workers-adapter/tree/v0.4.0).
+Before moving to 0.7, follow the [framework upgrade guide](https://github.com/laravel/rust-framework/blob/v0.7.0/docs/upgrade.md).
+Check inferred table names and preserve the exact bytes of existing text keys.
+The framework now formats ULIDs in lowercase. Changing the case of a stored ID
+can send a lookup to a different shard.
+
+For prepared layouts, stop traffic and run `workers:d1:prepare --offline --retire`
+with the old release first. Update the adapter dependencies and Vite plugin to
+`v0.5.0`, set the framework patch in Cargo.toml to
+`becc55783225f99838007d43c4041897905982b6`, and refresh both lockfiles.
+The `buckets-v1` layout stays the same. Run migrations and repeat the preparation
+audit before serving a prepared layout again.
 
 ## Run the official Inertia starter
 
@@ -13,7 +28,7 @@ Start in the root of a working Laravel Rust React Inertia starter with Rust 1.99
 (via rustup), Cargo, Node.js 24, and npm. Install the adapter with its console commands:
 
 ```sh
-cargo add laravel-workers --git https://github.com/bosunski/laravel-workers-adapter --tag v0.4.0 --features commands
+cargo add laravel-workers --git https://github.com/bosunski/laravel-workers-adapter --tag v0.5.0 --features commands
 ```
 
 In `src/main.rs`, register the command provider before `.run()`:
@@ -131,7 +146,7 @@ it with `worker_entry!(crate::configure(), views = "resources/templates")`.
 For a custom Vite frontend, install the plugin matching the adapter release:
 
 ```sh
-npm install --save-dev https://codeload.github.com/bosunski/laravel-workers-adapter/tar.gz/v0.4.0
+npm install --save-dev https://codeload.github.com/bosunski/laravel-workers-adapter/tar.gz/v0.5.0
 ```
 
 Replace the Inertia plugin in your Vite plugins list with `workersInertia()`
