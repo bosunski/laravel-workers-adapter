@@ -2,31 +2,29 @@ use std::ops::Range;
 
 use futures_util::future::try_join_all;
 
-use super::super::SqliteBinding;
 use super::{
-    DatabaseError, LogicalTable, Scan, SqliteResponse, SqliteStatement, Window, binding_error,
-    compare_rows,
+    DatabaseError, ReadContext, Scan, SqliteResponse, Window, binding_error, compare_rows,
 };
 
 impl Scan {
     pub(super) async fn all_rows(
         &self,
-        table: &LogicalTable,
+        context: &ReadContext<'_>,
     ) -> Result<SqliteResponse, DatabaseError> {
-        let rows = self.batch(table, &self.statement.sql, None).await?;
+        let rows = self.batch(context, &self.statement.sql, None).await?;
         Ok(rows.finish(None))
     }
 
     pub(super) async fn page(
         &self,
-        table: &LogicalTable,
+        context: &ReadContext<'_>,
         window: &Window,
         boundary_sql: &str,
     ) -> Result<SqliteResponse, DatabaseError> {
-        let mut offsets = vec![0; table.shards.len()];
+        let mut offsets = vec![0; context.table.shards.len()];
         let mut remaining = window.offset;
         let mut limit = window.limit;
-        let shard_count = i64::try_from(table.shards.len()).map_err(binding_error)?;
+        let shard_count = i64::try_from(context.table.shards.len()).map_err(binding_error)?;
         while remaining > 0 && limit > 0 {
             // At most (block - 1) rows per shard can precede the earliest
             // boundary. Its rank is therefore <= remaining. Discard that
@@ -36,7 +34,9 @@ impl Scan {
                 .iter()
                 .map(|offset| offset + (block - 1))
                 .collect::<Vec<_>>();
-            let boundaries = self.batch(table, boundary_sql, Some((&probes, 1))).await?;
+            let boundaries = self
+                .batch(context, boundary_sql, Some((&probes, 1)))
+                .await?;
             let Some(first) = boundaries.earliest_shard() else {
                 // All shards are shorter than the block. Still issue LIMIT 0
                 // to resolve and validate the requested projection.
@@ -48,27 +48,31 @@ impl Scan {
         }
 
         let rows = self
-            .batch(table, &self.statement.sql, Some((&offsets, limit)))
+            .batch(context, &self.statement.sql, Some((&offsets, limit)))
             .await?;
         Ok(rows.finish(Some(limit)))
     }
 
     async fn batch(
         &self,
-        table: &LogicalTable,
+        context: &ReadContext<'_>,
         sql: &str,
         bounds: Option<(&[i64], i64)>,
     ) -> Result<Batch, DatabaseError> {
-        let reads = table.shards.iter().enumerate().map(|(index, shard)| {
-            let sql = match bounds {
-                Some((offsets, limit)) => format!("{sql} limit {limit} offset {}", offsets[index]),
-                None => sql.to_owned(),
-            };
-            shard.query.query(SqliteStatement {
-                sql,
-                bindings: self.statement.bindings.clone(),
-            })
-        });
+        let reads = context
+            .table
+            .shards
+            .iter()
+            .enumerate()
+            .map(|(index, shard)| {
+                let sql = match bounds {
+                    Some((offsets, limit)) => {
+                        format!("{sql} limit {limit} offset {}", offsets[index])
+                    }
+                    None => sql.to_owned(),
+                };
+                context.query(shard, sql, &self.statement.bindings)
+            });
         let mut result = SqliteResponse::default();
         let mut ranges = Vec::new();
         for response in try_join_all(reads).await? {
@@ -81,7 +85,7 @@ impl Scan {
             result.rows.extend(response.rows);
             ranges.push(start..result.rows.len());
         }
-        Self::validate_keys(&result, &table.topology.key)?;
+        Self::validate_keys(&result, &context.table.topology.key)?;
         let terms = self.order_terms(&result)?;
         Ok(Batch {
             result,

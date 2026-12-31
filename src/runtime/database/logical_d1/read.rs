@@ -1,4 +1,7 @@
+mod guard;
 mod rows;
+
+use guard::ReadContext;
 
 use std::{cmp::Ordering, collections::BTreeSet};
 
@@ -57,7 +60,7 @@ struct Order {
 }
 
 impl Scan {
-    pub(super) fn validate_schema(&self, schema: &str) -> Result<(), DatabaseError> {
+    fn validate_schema(&self, schema: &str) -> Result<(), DatabaseError> {
         if self.order.is_empty() && matches!(self.operation, Read::All | Read::Count(None)) {
             return Ok(());
         }
@@ -75,13 +78,14 @@ impl Scan {
     }
 
     pub(super) async fn read(&self, table: &LogicalTable) -> Result<SqliteResponse, DatabaseError> {
+        let context = ReadContext::prepare(table, self).await?;
         match &self.operation {
-            Read::All => self.all_rows(table).await,
+            Read::All => self.all_rows(&context).await,
             Read::Page {
                 window,
                 boundary_sql,
-            } => self.page(table, window, boundary_sql).await,
-            Read::Count(window) => self.count_rows(&table.shards, window.as_ref()).await,
+            } => self.page(&context, window, boundary_sql).await,
+            Read::Count(window) => self.count_rows(&context, window.as_ref()).await,
         }
     }
 
@@ -106,12 +110,14 @@ impl Scan {
 
     async fn count_rows(
         &self,
-        shards: &[super::Shard],
+        context: &ReadContext<'_>,
         window: Option<&Window>,
     ) -> Result<SqliteResponse, DatabaseError> {
         let mut total = 0i64;
-        for shard in shards {
-            let response = shard.read_models(&self.statement).await?;
+        for shard in &context.table.shards {
+            let response = context
+                .query(shard, self.statement.sql.clone(), &self.statement.bindings)
+                .await?;
             let [row] = response.rows.as_slice() else {
                 return Err(binding_error("Expected a single count from each D1 shard"));
             };

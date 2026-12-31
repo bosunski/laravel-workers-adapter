@@ -261,6 +261,7 @@ test('ordinary and limited counts return one scalar row per shard', async t => {
     for (const query of [...counts.queries, ...limited]) {
         assert.match(query.sql, /^select count\(\*\) as `aggregate`, /);
         assert.doesNotMatch(query.sql, / limit | offset | order by /);
+        assert.match(query.statement, /pragma_table_info/);
         assert.equal(query.rows, 1);
     }
     assert.deepEqual(limited.map(query => query.binding), expanded.vars.D1_TABLE_SHARDS.bindings);
@@ -349,6 +350,7 @@ test('paginate(20) and deep filtered pages transfer bounded rows on 30,000 recor
     assert.ok(first.queries.every(query => !query.sql.startsWith('select 1 from')));
     for (const read of pageReads(first.queries, 20)) {
         assert.equal(read.rows, 20);
+        assert.match(read.statement, /pragma_index_xinfo/);
         assert.match(read.sql, /where `incidents`\.`priority` >= \? order by `incidents`\.`priority` desc, `incidents`\.`id` asc limit 20 offset 0$/);
     }
 
@@ -466,6 +468,55 @@ test('an incomplete deployment cannot insert even with a retained placement', as
 
     const env = await sharded.env();
     assert.equal(await env.DB_01.prepare("SELECT id FROM incidents WHERE id = 'incident-40'").first(), null);
+});
+
+test('schema checks preserve positional projections, binary values and empty headers', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    const { DB } = await ordinary.env();
+    const { DB_01, DB_02, DB_03 } = await sharded.env();
+    for (const db of [DB, DB_01, DB_02, DB_03]) {
+        await db.batch([
+            db.prepare('ALTER TABLE incidents ADD COLUMN present TEXT'),
+            db.prepare('ALTER TABLE incidents ADD COLUMN definition BLOB'),
+            db.prepare('ALTER TABLE incidents ADD COLUMN "42" INTEGER'),
+            db.prepare('ALTER TABLE incidents ADD COLUMN __proto__ TEXT'),
+        ]);
+    }
+
+    assert.deepEqual(await reportResponse(sharded, 'projected'), []);
+
+    for (const db of [DB, DB_01]) {
+        await db.prepare(`UPDATE incidents SET definition = x'00FF', "42" = 4,
+            __proto__ = 'value' WHERE id = 'incident-40'`).run();
+    }
+    const rows = await reportResponse(sharded, 'projected');
+
+    assert.deepEqual(rows, await reportResponse(ordinary, 'projected'));
+    assert.deepEqual(rows, [[null, 'incident-40', [0, 255], 4, 'value']]);
+});
+
+test('a 100-column wildcard page validates separately to stay within the D1 column limit', async t => {
+    const { ordinary, sharded } = await reportApps(t);
+    const { DB } = await ordinary.env();
+    const { DB_01, DB_02, DB_03 } = await sharded.env();
+    const extra = Array.from({ length: 97 }, (_, index) => 'extra_' + index + ' TEXT');
+    for (const db of [DB, DB_01, DB_02, DB_03]) {
+        await db.batch([
+            db.prepare('ALTER TABLE incidents RENAME TO previous'),
+            db.prepare('CREATE TABLE incidents (id TEXT PRIMARY KEY, title TEXT, priority INTEGER, ' + extra.join(', ') + ')'),
+            db.prepare('INSERT INTO incidents (id, title, priority) SELECT * FROM previous'),
+        ]);
+    }
+    await sharded.update({ ...expanded, main: 'trace.mjs' });
+
+    const page = await reportResponse(sharded, 'table-page');
+
+    assert.deepEqual(page.data, await reportResponse(ordinary, 'table-page'));
+    assert.deepEqual(page.data, reports.slice(0, 2));
+    assert.equal(page.queries.length, 3);
+    for (const query of page.queries) {
+        assert.match(query.statement, /^select \* from `incidents`/);
+    }
 });
 
 test('a deep page rejects schema drift on an empty shard', async t => {

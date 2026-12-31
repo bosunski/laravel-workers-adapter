@@ -196,6 +196,30 @@ async fn priorities() -> laravel::Result<Json<Vec<Report>>> {
     Ok(Json(reports))
 }
 
+async fn table_page() -> laravel::Result<Json<Vec<Report>>> {
+    let rows = connection("incident_store")?
+        .table("incidents")
+        .order_by(col("id").asc())
+        .limit(2)
+        .get()
+        .await?;
+    Ok(Json(rows))
+}
+
+type Detail = (Option<String>, String, Vec<u8>, i64, String);
+
+async fn projected_details() -> laravel::Result<Json<Vec<Detail>>> {
+    let details = connection("incident_store")?
+        .table("incidents")
+        .select(["present", "id", "definition", "42", "__proto__"])
+        .filter(col("42").between(2, 5))
+        .order_by(col("42").desc())
+        .limit(2)
+        .get()
+        .await?;
+    Ok(Json(details))
+}
+
 async fn report_counts() -> laravel::Result<Json<[u64; 4]>> {
     let total = Report::query().count().await?;
     let filtered = Report::query()
@@ -393,6 +417,8 @@ fn configure() -> ApplicationBuilder {
                 router.post("/reports/search", search_reports);
                 router.get("/reports/ordered", ordered_reports);
                 router.get("/reports/priorities", priorities);
+                router.get("/reports/projected", projected_details);
+                router.get("/reports/table-page", table_page);
                 router.get("/reports/counts", report_counts);
                 router.get("/reports/window-counts", window_counts);
                 router.get("/reports/page", report_page);

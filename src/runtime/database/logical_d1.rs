@@ -220,10 +220,7 @@ async fn prepare_shards(
 }
 
 // Routing hashes the exact text bytes. SQLite must enforce the same equality.
-async fn validated_schema(database: &D1Database, topology: &Topology) -> worker::Result<String> {
-    let schema = database
-        .prepare(
-            "SELECT tbl.sql AS definition FROM sqlite_schema AS tbl
+const SCHEMA_SQL: &str = "SELECT tbl.sql AS definition FROM sqlite_schema AS tbl
              JOIN pragma_table_info(?1) AS column_info
              JOIN pragma_index_list(?1) AS idx ON idx.origin = 'pk'
              JOIN pragma_index_xinfo(idx.name) AS part ON part.cid = column_info.cid
@@ -233,8 +230,11 @@ async fn validated_schema(database: &D1Database, topology: &Topology) -> worker:
                AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk > 1)
                AND NOT EXISTS (
                    SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE
-               )",
-        )
+               )";
+
+async fn validated_schema(database: &D1Database, topology: &Topology) -> worker::Result<String> {
+    let schema = database
+        .prepare(SCHEMA_SQL)
         .bind(&[topology.table.as_str().into(), topology.key.as_str().into()])?
         .first::<String>(Some("definition"))
         .await?;
@@ -267,20 +267,6 @@ async fn verified_owner(
 struct Shard {
     query: D1Sqlite,
     identity: ShardMarker,
-}
-
-impl Shard {
-    async fn read_models(
-        &self,
-        statement: &SqliteStatement,
-    ) -> Result<SqliteResponse, DatabaseError> {
-        self.query
-            .query(SqliteStatement {
-                sql: statement.sql.clone(),
-                bindings: statement.bindings.clone(),
-            })
-            .await
-    }
 }
 
 struct LogicalTable {
@@ -362,7 +348,7 @@ impl LogicalTable {
         Ok(())
     }
 
-    async fn validate_shards(&self) -> Result<String, DatabaseError> {
+    async fn validate_owners(&self) -> Result<(), DatabaseError> {
         let (first, rest) = self
             .shards
             .split_first()
@@ -374,27 +360,36 @@ impl LogicalTable {
             .verify_owner(&owner)
             .await
             .map_err(binding_error)?;
-        let schema = validated_schema(first.query.database(), &self.topology)
-            .await
-            .map_err(binding_error)?;
         for shard in rest {
-            let database = shard.query.database();
-            if verified_owner(database, &shard.identity).await? != owner {
+            if verified_owner(shard.query.database(), &shard.identity).await? != owner {
                 return Err(binding_error("D1 shards have different owners"));
             }
-            let definition = validated_schema(database, &self.topology)
+        }
+        Ok(())
+    }
+
+    async fn validate_shards(&self) -> Result<String, DatabaseError> {
+        self.validate_owners().await?;
+        let schema = validated_schema(self.shards[0].query.database(), &self.topology)
+            .await
+            .map_err(binding_error)?;
+        self.validate_definitions(&schema).await?;
+        Ok(schema)
+    }
+
+    async fn validate_definitions(&self, schema: &str) -> Result<(), DatabaseError> {
+        for shard in &self.shards[1..] {
+            let definition = validated_schema(shard.query.database(), &self.topology)
                 .await
                 .map_err(binding_error)?;
             if definition != schema {
                 return Err(binding_error("D1 shard table definitions differ"));
             }
         }
-        Ok(schema)
+        Ok(())
     }
 
     async fn scan(&self, scan: &read::Scan) -> Result<SqliteResponse, DatabaseError> {
-        let schema = self.validate_shards().await?;
-        scan.validate_schema(&schema)?;
         let mut result = scan.read(self).await?;
 
         // Do not return an obsolete prefix if another deployment expanded during the read.

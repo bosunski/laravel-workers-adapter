@@ -20,7 +20,8 @@ function traceStatement(statement, sql, binding, queries) {
                 return async options => {
                     const result = await target.raw(options);
                     const rows = result.length - Number(Boolean(options?.columnNames));
-                    queries.push({ binding, sql, rows });
+                    const payload = sql.match(/FROM \((select .*?)\) AS data\) AS payload/s);
+                    queries.push({ binding, sql: payload?.[1] ?? sql, statement: sql, rows });
                     return result;
                 };
             }
