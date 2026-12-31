@@ -259,11 +259,13 @@ The bound covers D1 calls and measured rows. Enumerating bindings and
 transferring and checking the published layout still scale with shard count.
 
 On 100 existing shards, ordinary provisioning used 515 calls, read 3,645
-rows and wrote zero. The guard and operator audit added 526 calls, 99,523
-reads and three writes. With totals, installation used 815 calls, 38,347
-reads and 600 writes. Its audit added 726 calls, 43,659 reads and three
-writes. Re-audit offline after any code, dependency, schema, binding or
-ledger change. Migration names cannot detect edits to an existing migration.
+rows and wrote zero. The guard and operator audit, including the check for
+an active move, added 527 calls, 99,531 reads and three writes. With totals,
+installation used 815 calls, 38,347 reads and 600 writes. Its audit added
+727 calls, 43,667 reads and three writes.
+
+Re-audit offline after any code, dependency, schema, binding or ledger change.
+Migration names cannot detect edits to an existing migration.
 Keep the same release throughout and retire old Workers before switching.
 
 ## Coordinated copy and cutover
