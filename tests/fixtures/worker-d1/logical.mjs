@@ -519,6 +519,46 @@ test('a 100-column wildcard page validates separately to stay within the D1 colu
     }
 });
 
+for (const [label, change] of [
+    ['wrong binding', "UPDATE _laravel_d1_identity SET binding = 'DB_03'"],
+    ['wrong physical identity', "UPDATE _laravel_d1_identity SET identity = 'other'"],
+    ['changed owner', "UPDATE _laravel_d1_owner SET owner = 'other'"],
+    ['missing owner', 'DELETE FROM _laravel_d1_owner'],
+    ['partition claim', "UPDATE _laravel_d1_identity SET partition_key = 'other'"],
+]) {
+    test('a warm guarded page rejects ' + label + ' on an empty shard', async t => {
+        const apps = await reportApps(t);
+        const { sharded } = apps;
+        await seedReports(apps, [20, 0, 20]);
+        assert.equal((await reportResponse(sharded, 'page-20')).total, 40);
+        const { DB_02 } = await sharded.env();
+
+        await DB_02.prepare(change).run();
+
+        assert.equal((await sharded.get('/api/reports/page-20')).status, 500);
+        assert.equal((await sharded.get('/api/reports/simple')).status, 500);
+    });
+}
+
+for (const [label, binding, change] of [
+    ['changed directory owner', 'DIRECTORY', "UPDATE _laravel_d1_owners SET owner = 'other'"],
+    ['missing publication', 'DIRECTORY', 'DELETE FROM _laravel_d1_table_topologies'],
+    ['missing recorded layout', 'DB_01', 'DELETE FROM _laravel_d1_layout'],
+    ['mismatched recorded size', 'DB_01', 'UPDATE _laravel_d1_layout SET shard_count = 2'],
+    ['wrong first binding', 'DB_01', "UPDATE _laravel_d1_identity SET binding = 'DB_02'"],
+]) {
+    test('a warm guarded read rejects ' + label, async t => {
+        const { sharded } = await reportApps(t);
+        assert.equal((await reportResponse(sharded, 'page-20')).total, 5);
+        const env = await sharded.env();
+
+        await env[binding].prepare(change).run();
+
+        assert.equal((await sharded.get('/api/reports/counts')).status, 500);
+        assert.equal((await sharded.get('/api/reports/simple')).status, 500);
+    });
+}
+
 test('a deep page rejects schema drift on an empty shard', async t => {
     const apps = await reportApps(t);
     const { sharded } = apps;

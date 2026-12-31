@@ -55,11 +55,15 @@ impl Layout {
             return Ok(None);
         };
 
-        let layout = Self::decode(&record.layout)?;
-        if record.shard_count != layout.shards.len() {
+        Self::from_record(&record.layout, record.shard_count).map(Some)
+    }
+
+    pub(super) fn from_record(stored: &str, count: usize) -> worker::Result<Self> {
+        let layout = Self::decode(stored)?;
+        if count != layout.shards.len() {
             return Err(Error::RustError("Invalid recorded D1 shard count".into()));
         }
-        Ok(Some(layout))
+        Ok(layout)
     }
 
     // A directory-only restore must not replace an appended database under

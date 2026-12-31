@@ -329,6 +329,10 @@ impl LogicalTable {
         let recorded = Layout::recorded(self.shards[0].query.database())
             .await
             .map_err(binding_error)?;
+        self.verify_publication(recorded).await
+    }
+
+    async fn verify_publication(&self, recorded: Option<Layout>) -> Result<(), DatabaseError> {
         let published = self
             .directory
             .load(&self.topology)

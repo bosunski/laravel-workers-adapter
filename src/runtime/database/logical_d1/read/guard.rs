@@ -1,16 +1,32 @@
 use serde::Deserialize;
 
-use super::super::{SCHEMA_SQL, Shard, SqliteBinding};
+use super::super::{Layout, SCHEMA_SQL, Shard, SqliteBinding};
 use super::{
     DatabaseError, LogicalTable, Read, Scan, SqliteCell, SqliteResponse, SqliteStatement,
     binding_error,
 };
 
+// Only a row from the expected physical database may admit a payload.
+// The first two bindings belong to SCHEMA_SQL.
+const VERIFIED_SHARD: &str = "SELECT owner FROM _laravel_d1_identity
+    JOIN _laravel_d1_owner USING (singleton)
+    WHERE singleton = 1 AND binding COLLATE BINARY = ?3
+      AND identity COLLATE BINARY = ?4 AND partition_key IS NULL";
+
+#[derive(Deserialize)]
+struct Anchor {
+    definition: String,
+    width: usize,
+    owner: String,
+    layout: String,
+    shard_count: usize,
+}
+
 // Per logical query, including all of its offset probes. Nothing survives
 // into the next Laravel call, even on a warm Worker.
 pub(super) struct ReadContext<'a> {
     pub(super) table: &'a LogicalTable,
-    schema: Option<String>,
+    anchor: Option<Anchor>,
 }
 
 impl<'a> ReadContext<'a> {
@@ -22,53 +38,61 @@ impl<'a> ReadContext<'a> {
             scan.validate_schema(&table.validate_shards().await?)?;
             return Ok(Self {
                 table,
-                schema: None,
+                anchor: None,
             });
         }
 
-        table.validate_owners().await?;
-        #[derive(Deserialize)]
-        struct Anchor {
-            definition: String,
-            width: usize,
-        }
-        let anchor = table.shards[0]
+        let first = &table.shards[0];
+        let anchor = first
             .query
             .database()
             .prepare(format!(
-                "SELECT definition, (SELECT count(*) FROM pragma_table_xinfo(?1)) AS width
-                 FROM ({SCHEMA_SQL})"
+                "SELECT definition, (SELECT count(*) FROM pragma_table_xinfo(?1)) AS width,
+                        owner, layout, shard_count
+                 FROM ({SCHEMA_SQL}) CROSS JOIN ({VERIFIED_SHARD})
+                 CROSS JOIN _laravel_d1_layout WHERE singleton = 1"
             ))
             .bind(&[
                 table.topology.table.as_str().into(),
                 table.topology.key.as_str().into(),
+                first.identity.binding.as_str().into(),
+                first.identity.identity.as_str().into(),
             ])
             .map_err(binding_error)?
             .first::<Anchor>(None)
             .await
             .map_err(binding_error)?
-            .ok_or_else(|| binding_error("Invalid D1 reference schema"))?;
+            .ok_or_else(|| binding_error("Invalid D1 reference shard"))?;
+        let recorded =
+            Layout::from_record(&anchor.layout, anchor.shard_count).map_err(binding_error)?;
+        table.verify_publication(Some(recorded)).await?;
+        table
+            .directory
+            .verify_owner(&anchor.owner)
+            .await
+            .map_err(binding_error)?;
         scan.validate_schema(&anchor.definition)?;
 
-        // Leave room for two extra columns and two parameters. Fall back
+        // Leave room for two extra columns and five parameters. Fall back
         // to independent validation near D1's limits, including SELECT *.
         // Reserve 2 KB of the 100 KB statement limit for the guard and bounds.
         let oversized_probe = matches!(&scan.operation, Read::Page { boundary_sql, .. } if boundary_sql.len() > 98_000);
         if anchor.width > 98
             || scan.order.len() > 98
-            || scan.statement.bindings.len() > 98
+            || scan.statement.bindings.len() > 95
             || scan.statement.sql.len() > 98_000
             || oversized_probe
         {
+            table.validate_owners().await?;
             table.validate_definitions(&anchor.definition).await?;
             return Ok(Self {
                 table,
-                schema: None,
+                anchor: None,
             });
         }
         Ok(Self {
             table,
-            schema: Some(anchor.definition),
+            anchor: Some(anchor),
         })
     }
 
@@ -78,7 +102,7 @@ impl<'a> ReadContext<'a> {
         sql: String,
         values: &[SqliteCell],
     ) -> Result<SqliteResponse, DatabaseError> {
-        let Some(expected) = &self.schema else {
+        let Some(anchor) = &self.anchor else {
             return shard
                 .query
                 .query(SqliteStatement {
@@ -93,19 +117,22 @@ impl<'a> ReadContext<'a> {
         // column distinguishes an empty LEFT JOIN from a row with a NULL key.
         let sql = format!(
             "SELECT CASE WHEN row_number() OVER () = 1 THEN guard.definition END, payload.*
-             FROM ({SCHEMA_SQL}) AS guard
+             FROM ({VERIFIED_SHARD} AND owner COLLATE BINARY = ?5) CROSS JOIN ({SCHEMA_SQL}) AS guard
              LEFT JOIN (SELECT data.*, 1 AS present FROM ({sql}) AS data) AS payload ON 1"
         );
         let mut bindings = vec![
             SqliteCell::Text(self.table.topology.table.clone()),
             SqliteCell::Text(self.table.topology.key.clone()),
+            SqliteCell::Text(shard.identity.binding.clone()),
+            SqliteCell::Text(shard.identity.identity.clone()),
+            SqliteCell::Text(anchor.owner.clone()),
         ];
         bindings.extend_from_slice(values);
         let mut result = shard.query.query(SqliteStatement { sql, bindings }).await?;
         let Some(SqliteCell::Text(schema)) = result.rows.first().and_then(|row| row.first()) else {
-            return Err(binding_error("Missing or invalid D1 shard schema"));
+            return Err(binding_error("Invalid D1 shard identity, owner or schema"));
         };
-        if schema != expected {
+        if schema != &anchor.definition {
             return Err(binding_error("D1 shard table definitions differ"));
         }
         let width = result.columns.len();
