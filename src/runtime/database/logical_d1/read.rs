@@ -85,7 +85,7 @@ impl Scan {
         }
     }
 
-    fn validate_keys(result: &SqliteResponse, model_key: &str) -> Result<usize, DatabaseError> {
+    fn validate_keys(result: &SqliteResponse, model_key: &str) -> Result<(), DatabaseError> {
         let key = result
             .columns
             .iter()
@@ -101,7 +101,7 @@ impl Scan {
             }
         }
 
-        Ok(key)
+        Ok(())
     }
 
     async fn count_rows(

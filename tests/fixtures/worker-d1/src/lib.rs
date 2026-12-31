@@ -277,15 +277,6 @@ async fn cursor_page() -> laravel::Result<Json<laravel::pagination::CursorPagina
     Ok(Json(page))
 }
 
-async fn key_cursor() -> laravel::Result<Json<laravel::pagination::CursorPaginator<Report>>> {
-    Ok(Json(
-        Report::query()
-            .order_by(Report::id.asc())
-            .cursor_paginate(2)
-            .await?,
-    ))
-}
-
 async fn default_page() -> laravel::Result<Json<laravel::pagination::Paginator<Report>>> {
     Ok(Json(Report::query().paginate(2).await?))
 }
@@ -410,7 +401,6 @@ fn configure() -> ApplicationBuilder {
                 router.get("/reports/simple", simple_page);
                 router.get("/reports/default-page", default_page);
                 router.get("/reports/cursor", cursor_page);
-                router.get("/reports/key-cursor", key_cursor);
                 router.get("/reports/window", report_window);
                 router.post("/reports/update/{id}", update_report);
                 router.post("/reports/update-selected/{id}", update_selected);

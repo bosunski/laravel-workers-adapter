@@ -6,6 +6,44 @@ use super::{
 };
 
 impl LogicalTable {
+    pub(super) async fn insert_target(&self, key: &str) -> Result<&Shard, DatabaseError> {
+        self.verify_layout().await?;
+        let first = &self.shards[0];
+        let owner = verified_owner(first.query.database(), &first.identity).await?;
+        self.directory
+            .verify_owner(&owner)
+            .await
+            .map_err(binding_error)?;
+
+        // Placements can outlive a delete or be lost on restore. Check every
+        // physical key before claiming an ID, even outside its hash history.
+        for shard in &self.shards {
+            let (claim, present) = self.probe_key(shard, key).await?;
+            if claim != owner {
+                return Err(binding_error("D1 shards have different owners"));
+            }
+            if present {
+                return Err(binding_error("D1 key already exists"));
+            }
+        }
+
+        self.verify_layout().await?;
+        // A retained placement wins over the current hash. Concurrent inserts
+        // converge on this reservation and the local primary key decides the winner.
+        let target = &self.shards[stable_hash(key) % self.shards.len()];
+        let binding = self
+            .directory
+            .reserve(key, &target.identity.binding)
+            .await
+            .map_err(binding_error)?;
+        let shard = self.binding(&binding)?;
+        verified_owner(shard.query.database(), &shard.identity).await?;
+        validated_schema(shard.query.database(), &self.topology)
+            .await
+            .map_err(binding_error)?;
+        Ok(shard)
+    }
+
     // A write must target one explicit text ID. Do not expand an arbitrary
     // filter into multiple independently committed statements.
     pub(super) async fn write(

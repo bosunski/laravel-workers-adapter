@@ -243,12 +243,15 @@ let page = Post::query()
   Worker memory scales with page size and shard count, independent of the
   offset. D1 can still scan or sort many rows per probe. Index the filter
   and order columns and prefer cursors for long traversals.
-- Pages check each candidate ID against the other shards with batched
-  primary-key lookups. A single page cannot establish uniqueness for
-  unseen rows. To check a large, static table without loading it all at
-  once, traverse every unfiltered cursor page in primary-key order. Each
-  page rejects duplicates even if another copy lies outside its local limit.
-- Insert one explicit text ID at a time. Updates and deletes require one
+- Pages reject duplicate IDs among the rows merged for the page. A duplicate
+  outside those candidates can inflate totals or shift page boundaries.
+  After external writes or restores, use an unfiltered full read to check
+  all IDs on a static table that fits in memory. A cursor walk can miss
+  equal keys on opposite sides of a page boundary.
+- Insert one explicit text ID at a time. Inserts check every published
+  shard before reserving the ID in the directory. Concurrent inserts use
+  the same placement and the local primary key rejects conflicts.
+  Updates and deletes require one
   exact key equality and check all shards before writing once. Updates accept
   bound non-key assignments and abort on conflicts. Deletes retain existing
   placements for reuse. Mutating inbound foreign-key actions for the requested
@@ -257,7 +260,7 @@ let page = Post::query()
 
 There is no cross-shard transaction or snapshot. Separate statements can
 observe different data, including the count and page reads in `paginate()`.
-Keep schema changes separate from writes. Scans, updates and deletes require
+Keep schema changes separate from writes. Scans and writes require
 the complete published layout, even when a point lookup can still succeed.
 
 ### Durable Objects with HTTP and RPC

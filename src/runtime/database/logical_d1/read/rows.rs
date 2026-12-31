@@ -50,7 +50,6 @@ impl Scan {
         let rows = self
             .batch(table, &self.statement.sql, Some((&offsets, limit)))
             .await?;
-        rows.check_candidates(table).await?;
         Ok(rows.finish(Some(limit)))
     }
 
@@ -82,23 +81,21 @@ impl Scan {
             result.rows.extend(response.rows);
             ranges.push(start..result.rows.len());
         }
-        let key = Self::validate_keys(&result, &table.topology.key)?;
+        Self::validate_keys(&result, &table.topology.key)?;
         let terms = self.order_terms(&result)?;
         Ok(Batch {
             result,
             ranges,
-            key,
             terms,
         })
     }
 }
 
 // Before sorting, each shard owns one contiguous range of the response.
-// Keep that provenance for boundary selection and duplicate checks.
+// Use these ranges to identify the shard with the earliest boundary.
 struct Batch {
     result: SqliteResponse,
     ranges: Vec<Range<usize>>,
-    key: usize,
     terms: Vec<(usize, bool)>,
 }
 
@@ -130,36 +127,5 @@ impl Batch {
                 .truncate(usize::try_from(limit).unwrap_or(usize::MAX));
         }
         self.result
-    }
-
-    // A copy in another shard can fall outside its local LIMIT or predicate.
-    // Probe its primary key even when that copy isn't in the merge buffer.
-    async fn check_candidates(&self, table: &LogicalTable) -> Result<(), DatabaseError> {
-        const D1_PARAMETER_LIMIT: usize = 100;
-        for (shard, local) in table.shards.iter().zip(&self.ranges) {
-            let other_keys = self.result.rows[..local.start]
-                .iter()
-                .chain(&self.result.rows[local.end..])
-                .map(|row| &row[self.key])
-                .collect::<Vec<_>>();
-            for keys in other_keys.chunks(D1_PARAMETER_LIMIT) {
-                let placeholders = vec!["?"; keys.len()].join(", ");
-                let sql = format!(
-                    "select 1 from `{}` where `{}` COLLATE BINARY in ({placeholders}) limit 1",
-                    table.topology.table, table.topology.key,
-                );
-                let response = shard
-                    .query
-                    .query(SqliteStatement {
-                        sql,
-                        bindings: keys.iter().copied().cloned().collect(),
-                    })
-                    .await?;
-                if !response.rows.is_empty() {
-                    return Err(binding_error("The same ID exists on multiple D1 shards"));
-                }
-            }
-        }
-        Ok(())
     }
 }

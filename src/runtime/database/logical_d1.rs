@@ -310,37 +310,26 @@ impl LogicalTable {
                 "Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups, updates and deletes, filtered or ordered reads and counts",
             ));
         };
-        let key = operation.key();
-        let hash = stable_hash(key);
-        let shard = match self.directory.lookup(key).await.map_err(binding_error)? {
-            Some(binding) => self.binding(&binding)?,
-            None => {
-                let target = self.locate_unmapped(key, hash).await?;
-                match operation {
-                    Operation::Find(_) => target,
-                    Operation::Insert(_) => {
-                        let binding = self
-                            .directory
-                            .reserve(key, &target.identity.binding)
-                            .await
-                            .map_err(binding_error)?;
-                        self.binding(&binding)?
-                    }
-                }
+        let shard = match operation {
+            Operation::Find(key) => {
+                let shard = match self.directory.lookup(key).await.map_err(binding_error)? {
+                    Some(binding) => self.binding(&binding)?,
+                    None => self.locate_unmapped(key, stable_hash(key)).await?,
+                };
+                verified_owner(shard.query.database(), &shard.identity).await?;
+                // The column can default to NOCASE even with a BINARY key index.
+                statement.sql = statement.sql.replacen(" = ?", " COLLATE BINARY = ?", 1);
+                shard
+            }
+            Operation::Insert(key) => {
+                let shard = self.insert_target(key).await?;
+                // Override schema-level REPLACE policies, including on concurrent retries.
+                statement.sql = statement
+                    .sql
+                    .replacen("insert into ", "insert or abort into ", 1);
+                shard
             }
         };
-        verified_owner(shard.query.database(), &shard.identity).await?;
-        // A migration on another deployment may have changed a warm isolate's schema.
-        if matches!(operation, Operation::Insert(_)) {
-            validated_schema(shard.query.database(), &self.topology)
-                .await
-                .map_err(binding_error)?;
-        }
-        // The column can default to NOCASE even when its primary-key index is BINARY.
-        // Only a validated equality predicate reaches this point.
-        if matches!(operation, Operation::Find(_)) {
-            statement.sql = statement.sql.replacen(" = ?", " COLLATE BINARY = ?", 1);
-        }
         if returns_rows {
             shard.query.query(statement).await
         } else {
@@ -466,15 +455,25 @@ impl LogicalTable {
     }
 
     async fn contains(&self, shard: &Shard, key: &str) -> Result<bool, DatabaseError> {
-        // Combine the identity check and indexed probe in a single D1 request.
+        let (_, present) = self.probe_key(shard, key).await?;
+        Ok(present)
+    }
+
+    async fn probe_key(&self, shard: &Shard, key: &str) -> Result<(String, bool), DatabaseError> {
+        #[derive(Deserialize)]
+        struct Probe {
+            owner: String,
+            present: u32,
+        }
+
         // No marker row means a binding conflict, not a missing record.
         let sql = format!(
-            "SELECT EXISTS(SELECT 1 FROM `{}` WHERE `{}` COLLATE BINARY = ?1) AS present
-             FROM _laravel_d1_identity WHERE singleton = 1 AND binding = ?2
-             AND identity = ?3 AND partition_key IS NULL",
+            "SELECT owner, EXISTS(SELECT 1 FROM `{}` WHERE `{}` COLLATE BINARY = ?1) AS present
+             FROM _laravel_d1_identity JOIN _laravel_d1_owner USING (singleton)
+             WHERE singleton = 1 AND binding = ?2 AND identity = ?3 AND partition_key IS NULL",
             self.topology.table, self.topology.key
         );
-        let present = shard
+        let probe = shard
             .query
             .database()
             .prepare(sql)
@@ -484,11 +483,11 @@ impl LogicalTable {
                 shard.identity.identity.as_str().into(),
             ])
             .map_err(binding_error)?
-            .first::<u32>(Some("present"))
+            .first::<Probe>(None)
             .await
             .map_err(binding_error)?
             .ok_or_else(|| binding_error("D1 shard identity mismatch during placement recovery"))?;
-        Ok(present == 1)
+        Ok((probe.owner, probe.present == 1))
     }
 
     fn operation<'a>(&self, statement: &'a SqliteStatement) -> Option<Operation<'a>> {
@@ -552,14 +551,6 @@ impl LogicalTable {
 enum Operation<'a> {
     Find(&'a str),
     Insert(&'a str),
-}
-
-impl<'a> Operation<'a> {
-    fn key(&self) -> &'a str {
-        match self {
-            Self::Find(key) | Self::Insert(key) => key,
-        }
-    }
 }
 
 fn stable_hash(key: &str) -> usize {
