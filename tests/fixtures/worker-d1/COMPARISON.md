@@ -265,3 +265,59 @@ reads and 600 writes. Its audit added 726 calls, 43,659 reads and three
 writes. Re-audit offline after any code, dependency, schema, binding or
 ledger change. Migration names cannot detect edits to an existing migration.
 Keep the same release throughout and retire old Workers before switching.
+
+## Coordinated copy and cutover
+
+Use `--test-name-pattern='coordinated bucket'` for this separate workerd
+experiment. During provisional copy a stable Worker continues serving all
+requests on the original layout, including writes to moving IDs. The
+operator then closes admission, drains current requests and reconciles
+the provisional copy against the fenced sources. It publishes and cleans
+up before opening the expanded layout. Waiting happens inside the Worker
+before dispatch. **Every request can stall during the switch.**
+
+| Initial shards | Target rows after traffic | Audit and setup calls | Move calls | Move reads | Move writes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | 9,691 | 114 | 555 | 217,107 | 38,798 |
+| 10 | 2,752 | 188 | 360 | 148,036 | 11,058 |
+| 100 | 307 | 1,034 | 1,146 | 127,177 | 1,458 |
+
+The runs start with 30,000 records and no totals. During copy the test
+updates, deletes and creates moving IDs and compares a deep page. Another
+create and page arrive during cutover. Each completes in its original
+request. The final ordered report and all 30,001 records match single D1.
+The initial 100-shard audit and setup read 161,777 rows and wrote five.
+These figures exclude serving traffic, seeding and independent assertions.
+
+**Request cost.** Each coordinated request reserves and releases a row
+in the directory, even for a read. A warm lookup on 100 shards went from
+11 to 13 calls, 63 to 67 rows read and zero to two written. A deep page
+during copy used 1,162 calls, read 118,901 rows and wrote two. In one local
+run both queued requests waited 68 polls at 100 ms intervals, over 6.8
+seconds. The create including the expanded cold boot used 596 calls and
+the page used 287. Which request pays for startup and how long each waits
+depend on scheduling. Polling stops at 150 attempts or a 15-second
+deadline. A timeout returns 503 before dispatch. No response or ambiguous
+write is replayed. A long pause or unavailable database can still fail a
+request. These measurements do not establish hosted capacity or latency.
+
+**Local operator sequence.** Use one operator and immutable code, bindings,
+schema and migration catalog. Keep the spare outside the active list.
+The coordinated path supports installed totals. Mode changes require
+quiescence and retirement of the previous Workers.
+
+1. For a prepared deployment, use `retirePrepared` with its exact revision.
+   Boot the ordinary original layout. Persist the trusted `planCoordinated`
+   result before `enableCoordinated`. The plan holds the provisional rows.
+2. Set `TEST_BUCKET_MOVE` to the plan’s `admission` object on the local
+   trace Worker. Route all traffic through it for the move. Run
+   `resumeCoordinated` with the same plan after any interruption.
+3. After activation retire the coordinated Workers, call `retireCoordinated`
+   with the exact token and boot the ordinary expanded layout. A new
+   prepared revision requires another full audit.
+
+The operator waits up to ten seconds for admitted requests to drain.
+A lost admission or release acknowledgement may leave a reservation.
+It never expires automatically. Keep admission closed, stop every Worker
+and verify quiescence before removing an identified abandoned reservation
+and resuming. Never clear a reservation on elapsed time alone.

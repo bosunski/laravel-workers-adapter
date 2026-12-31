@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { maintain } from '../../../scripts/d1/placements.mjs';
-import { bucket, hashKey, planMove, planTransition, prepareDeployment, resumeMove, resumeTransition } from './buckets.mjs';
+import {
+    bucket, enableCoordinated, hashKey, planCoordinated, planMove, planTransition,
+    prepareDeployment, resumeCoordinated, resumeMove, resumeTransition,
+} from './buckets.mjs';
 
 const rows = Array.from({ length: 30_000 }, (_, i) => ({
     id: String(i).padStart(6, '0'),
@@ -406,4 +409,112 @@ export async function comparePrepared(t, single, buckets, config, install) {
     assert.deepEqual(result.data, (await measure(t, 'page single', single.get(page))).data);
     assert.equal(result.data.total, 30000);
     assert.equal((await measure(t, 'prepared delete', buckets.post(remove))).data, 1);
+}
+
+export async function compareCoordinated(t, single, buckets, config, spare) {
+    await seedBuckets(t, single, buckets);
+    const setup = moveMeter(await buckets.env());
+    const audit = {
+        ...buckets,
+        async get(path) {
+            const response = await buckets.get(path);
+            await measure(t, 'coordination audit', response.clone());
+            return response;
+        },
+    };
+    const plan = await planCoordinated(audit, setup, spare);
+    await enableCoordinated(setup, plan);
+    reportMove(t, 'coordination plan', setup, plan);
+    const [changed, removed] = plan.prefill;
+    const cutoff = 16_384 - Math.floor(16_384 / (plan.base + 1));
+    const [added, queued] = Array.from({ length: 10000 }, (_, i) => 'add-' + i)
+        .filter(id => bucket(id) >= cutoff);
+    assert.ok(added && queued);
+
+    const lookup = app => app.find(changed.id);
+    const update = app => app.post('/api/reports/update/' + changed.id);
+    const remove = app => app.post('/api/reports/delete-table/' + removed.id);
+    const insert = app => app.insert(added);
+    const deep = app => app.get('/api/reports/page-20?page=1301');
+    const page = app => app.get('/api/reports/page-20');
+    const before = await measure(t, 'lookup before gate', lookup(buckets));
+    config.vars.TEST_BUCKET_MOVE = plan.admission;
+    await buckets.update(config);
+    await measure(t, 'stable boot', buckets.get('/api/no-such-route'), 404);
+    const admitted = await measure(t, 'lookup with gate', lookup(buckets));
+    assert.deepEqual(admitted.data, before.data);
+    assert.equal(calls(admitted), calls(before) + 2);
+    assert.equal(admitted.rows.written, before.rows.written + 2);
+
+    const env = await buckets.env();
+    const meter = moveMeter(env);
+    const copy = [];
+    const waiting = [];
+    // Consume streaming workerd responses as they arrive, even while the
+    // operator is still copying the remaining batches.
+    async function capture(request) {
+        const response = await request;
+        return new Response(await response.arrayBuffer(), { status: response.status });
+    }
+    const during = {
+        async batch(binding, statements) {
+            await meter.batch(binding, statements);
+            if (copy.length === 0 && statements[0][0].startsWith('INSERT INTO incidents')) {
+                for (const request of [update, remove, insert, deep]) {
+                    copy.push(await capture(request(buckets)));
+                }
+            }
+        },
+        async query(binding, sql, ...args) {
+            const result = await meter.query(binding, sql, ...args);
+            if (sql.startsWith("UPDATE _fixture_move SET phase = 'closed'")) {
+                waiting.push(capture(buckets.insert(queued)), capture(page(buckets)));
+            }
+            return result;
+        },
+    };
+
+    assert.equal(await resumeCoordinated(during, plan), 'active');
+    reportMove(t, 'coordinated move', meter, plan);
+    assert.equal(copy.length, 4);
+    assert.equal(waiting.length, 2);
+    const [created, global] = await Promise.all(waiting);
+    for (const [label, response, request] of [
+        ['copy update', copy[0], update],
+        ['copy delete', copy[1], remove],
+        ['copy insert', copy[2], insert],
+        ['copy deep', copy[3], deep],
+    ]) {
+        const result = await measure(t, label, response);
+        const ordinary = await measure(t, label + ' single', request(single));
+        assert.deepEqual(result.data, ordinary.data);
+        assert.equal(result.waits, 0);
+    }
+    const write = await measure(t, 'queued insert', created);
+    const read = await measure(t, 'queued page', global);
+    assert.ok(write.waits > 0 && read.waits > 0);
+    assert.deepEqual(write.data, (await measure(t, 'insert single', single.insert(queued))).data);
+    assert.deepEqual(read.data, (await measure(t, 'page single', page(single))).data);
+
+    const ordered = '/api/reports/ordered';
+    const result = await measure(t, 'final ordered', buckets.get(ordered));
+    assert.deepEqual(result.data, (await measure(t, 'final single', single.get(ordered))).data);
+    assert.equal(result.data.length, 29999);
+
+    // New keys default to priority zero and are absent from the filtered
+    // order above. Include every field and every row in the final check.
+    const all = await measure(t, 'all priorities', buckets.get('/api/reports/priorities'));
+    const ordinary = await measure(t, 'all single', single.get('/api/reports/priorities'));
+    const byId = (a, b) => a.id.localeCompare(b.id, 'en');
+    assert.equal(all.data.length, 30001);
+    assert.deepEqual(all.data.sort(byId), ordinary.data.sort(byId));
+    const expected = plan.prefill.map(row => row.id).filter(id => id !== removed.id);
+    expected.push(added, queued);
+    assert.deepEqual(await env[spare].prepare('SELECT id FROM incidents ORDER BY id').raw(),
+        expected.sort().map(id => [id]));
+    assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _fixture_requests').raw(), []);
+    t.diagnostic('admission ' + JSON.stringify({
+        moved: expected.length, writeWaits: write.waits, readWaits: read.waits,
+        writeMs: write.admissionMs, readMs: read.admissionMs,
+    }));
 }

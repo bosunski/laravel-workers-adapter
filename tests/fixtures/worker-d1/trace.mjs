@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { serveDuringMove } from './admission.mjs';
 import FixtureWorker from './build/worker/shim.mjs';
 
 // Keep binding identities stable for warm requests. Only the active fetch
@@ -190,7 +191,13 @@ export default {
                 return Response.json(stats);
             }
 
-            const response = await new FixtureWorker(ctx, bindings).fetch(request);
+            const dispatch = () => new FixtureWorker(ctx, bindings).fetch(request);
+            let response;
+            if (env.TEST_BUCKET_MOVE) {
+                response = await serveDuringMove(bindings, stats, dispatch, admissionObserver(request, bindings));
+            } else {
+                response = await dispatch();
+            }
             if (!response.ok) {
                 return Response.json(stats, { status: response.status });
             }
@@ -198,3 +205,24 @@ export default {
         });
     },
 };
+
+// Synchronize overlapping test requests without adding maintenance routes.
+function admissionObserver(request, env) {
+    const label = request.headers.get('x-test-admission');
+    if (!env.TEST_ADMISSION_EVENTS || !label) {
+        return;
+    }
+    return async event => {
+        await env.DB.prepare('INSERT INTO events VALUES (?, ?)').bind(label, event).run();
+        if (label === 'hold' && event === 'admitted') {
+            const deadline = Date.now() + 10000;
+            const state = env.DIRECTORY.prepare('SELECT phase FROM _fixture_move');
+            while (await state.first('phase') !== 'closed') {
+                if (Date.now() > deadline) {
+                    throw new Error('Expected admission to close');
+                }
+                await scheduler.wait(25);
+            }
+        }
+    };
+}

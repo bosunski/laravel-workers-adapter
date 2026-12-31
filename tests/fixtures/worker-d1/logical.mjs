@@ -8,8 +8,11 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { localQueries, remoteQueries } from '../../../scripts/d1-placements.mjs';
 import { maintain } from '../../../scripts/d1/placements.mjs';
-import { planMove, planTransition, prepareDeployment, resumeMove, resumeTransition } from './buckets.mjs';
-import { compareLayouts, comparePrepared, compareTotals, compareTransition } from './comparison.mjs';
+import {
+    enableCoordinated, planCoordinated, planMove, planTransition, prepareDeployment, resumeCoordinated,
+    resumeMove, resumeTransition, retireCoordinated, retirePrepared,
+} from './buckets.mjs';
+import { compareCoordinated, compareLayouts, comparePrepared, compareTotals, compareTransition } from './comparison.mjs';
 
 const { createTestHarness, getPlatformProxy } = createRequire(realpathSync(process.argv[2]))('wrangler');
 const origin = 'https://shards.example';
@@ -3132,3 +3135,244 @@ for (const [label, change, error] of [
             manifest.revision);
     });
 }
+
+async function coordinatedFixture(t) {
+    const config = bucketConfig();
+    config.d1_databases = expanded.d1_databases;
+    const app = await start(t, config);
+    assert.deepEqual(await allIncidents(app), []);
+    const initialEnv = await app.env();
+    await reportColumns(initialEnv.DB_01);
+    await reportColumns(initialEnv.DB_02);
+    await initialEnv.DB.prepare('CREATE TABLE events (label TEXT, event TEXT)').run();
+    await app.update(withTotals(config, true));
+    assert.equal((await app.insert('retry')).status, 200);
+    assert.equal((await app.insert('A')).status, 200);
+
+    const coordinated = measuredConfig(withTotals(config));
+    await app.update(coordinated);
+    const setup = moveAccess(await app.env());
+    const plan = await planCoordinated(app, setup, 'DB_03');
+    await enableCoordinated(setup, plan);
+    coordinated.vars.TEST_BUCKET_MOVE = plan.admission;
+    coordinated.vars.TEST_ADMISSION_EVENTS = '1';
+    coordinated.vars.TEST_TRACE_WRITES = '1';
+    await app.update(coordinated);
+    const env = await app.env();
+    return { app, plan, env, access: moveAccess(env), coordinated };
+}
+
+test('coordinated bucket copy reconciles moving writes before the switch', async t => {
+    const { app, plan, access, env } = await coordinatedFixture(t);
+    const interrupted = loseAcknowledgement(access, 'INSERT INTO incidents');
+    await assert.rejects(resumeCoordinated(interrupted, plan), /Lost batch acknowledgement/);
+
+    assert.deepEqual(await ids(env.DB_03), [['A'], ['retry']]);
+    assert.equal((await app.post('/api/reports/update/retry')).status, 200);
+    assert.equal((await app.post('/api/reports/delete-table/A')).status, 200);
+    assert.equal((await app.insert('test')).status, 200);
+    assert.equal((await (await app.get('/api/reports/page-20')).json()).data.total, 1);
+
+    assert.equal(await resumeCoordinated(access, plan), 'active');
+    assert.deepEqual(await env.DB_03.prepare('SELECT * FROM incidents ORDER BY id').raw(),
+        [['retry', 'resolved', 7], ['test', null, 0]]);
+    assert.equal((await (await app.get('/api/reports/page-20')).json()).data.total, 1);
+    assert.equal((await (await app.post('/api/reports/delete-table/retry')).json()).data, 1);
+    assert.equal((await (await app.get('/api/reports/page-20')).json()).data.total, 0);
+});
+
+function observeAdmission(label) {
+    return { headers: { 'x-test-admission': label } };
+}
+
+async function waitForAdmission(t, env, label, event) {
+    await t.waitFor(async () => {
+        const observed = await env.DB.prepare('SELECT event FROM events WHERE label = ? AND event = ?')
+            .bind(label, event).raw();
+        assert.deepEqual(observed, [[event]]);
+    }, { timeout: 5000 });
+}
+
+test('coordinated bucket close drains an admitted writer while other requests run concurrently', async t => {
+    const { app, plan, access, env } = await coordinatedFixture(t);
+    const inFlight = app.post('/api/reports/update/retry', observeAdmission('hold'));
+    await waitForAdmission(t, env, 'hold', 'admitted');
+    const page = await app.get('/api/reports/page-20');
+    assert.equal(page.status, 200);
+    assert.equal((await page.json()).data.total, 0);
+    assert.equal(await env.DIRECTORY.prepare('SELECT count(*) FROM _fixture_requests').first('count(*)'), 1);
+
+    const moving = resumeCoordinated(access, plan);
+    const changed = await inFlight;
+    assert.equal(changed.status, 200);
+    assert.deepEqual((await changed.json()).data, { id: 'retry', title: 'resolved', priority: 7 });
+    assert.equal(await moving, 'active');
+    assert.deepEqual(await env.DB_03.prepare("SELECT title FROM incidents WHERE id = 'retry'").raw(), [['resolved']]);
+    assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _fixture_requests').raw(), []);
+});
+
+for (const [phase, stage, failure] of [
+    ['publication skew', 'UPDATE _laravel_d1_layout', /Lost statement acknowledgement/],
+    ['directory activation', 'UPDATE _laravel_d1_table_topologies', /Lost statement acknowledgement/],
+    ['partial cleanup', 'UPDATE _laravel_d1_buckets SET generation = ? WHERE', /Lost batch acknowledgement/],
+]) {
+    test('coordinated bucket requests wait through ' + phase + ' and dispatch once', async t => {
+        const { app, plan, access, env } = await coordinatedFixture(t);
+        const interrupted = loseAcknowledgement(access, stage);
+        await assert.rejects(resumeCoordinated(interrupted, plan), failure);
+        assert.deepEqual(await access.query('DIRECTORY', 'SELECT phase FROM _fixture_move'), [{ phase: 'closed' }]);
+
+        const write = app.post('/api/incidents/test', observeAdmission('write'));
+        const lookup = app.get('/api/incidents/retry', observeAdmission('lookup'));
+        const page = app.get('/api/reports/page-20', observeAdmission('page'));
+        for (const label of ['write', 'lookup', 'page']) {
+            await waitForAdmission(t, env, label, 'waiting');
+        }
+        assert.deepEqual(await ids(env.DB_03), [['A'], ['retry']]);
+
+        assert.equal(await resumeCoordinated(access, structuredClone(plan)), 'active');
+        const responses = await Promise.all([write, lookup, page]);
+        for (const response of responses) {
+            assert.equal(response.status, 200);
+        }
+        const [created, found, result] = await Promise.all(responses.map(response => response.json()));
+        for (const trace of [created, found, result]) {
+            assert.ok(trace.waits >= 1);
+        }
+        assert.deepEqual(created.data, { id: 'test' });
+        assert.deepEqual(created.writes.filter(write => write.sql.startsWith('insert or abort')).map(write => write.binding),
+            ['DB_03']);
+        assert.deepEqual(found.data, { id: 'retry' });
+        assert.equal(result.data.total, 0);
+        assert.deepEqual(await ids(env.DB_03), [['A'], ['retry'], ['test']]);
+        assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _fixture_requests').raw(), []);
+        assert.equal(await resumeCoordinated(access, plan), 'active');
+    });
+}
+
+test('coordinated bucket admission releases failed requests without replaying ambiguous writes', async t => {
+    const { app, plan, access, env } = await coordinatedFixture(t);
+    const response = await app.post('/api/incidents/test', { headers: { 'x-test-interrupt': 'physical' } });
+    assert.equal(response.status, 500);
+    const trace = await response.json();
+    assert.equal(trace.interrupted, true);
+    assert.equal(trace.writes.filter(write => write.sql.startsWith('insert or abort')).length, 1);
+    assert.equal((await app.insert('test')).status, 500);
+    assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _fixture_requests').raw(), []);
+
+    assert.equal(await resumeCoordinated(access, plan), 'active');
+    assert.deepEqual(await ids(env.DB_03), [['A'], ['retry'], ['test']]);
+});
+
+test('coordinated bucket admission never expires a reservation without operator quiescence', async t => {
+    const { app, plan, access, env, coordinated } = await coordinatedFixture(t);
+    await env.DIRECTORY.prepare("INSERT INTO _fixture_requests VALUES ('orphan', 'copying')").run();
+    await assert.rejects(resumeCoordinated(access, plan, 50), /Requests have not drained/);
+    assert.deepEqual(await access.query('DIRECTORY', 'SELECT phase FROM _fixture_move'), [{ phase: 'closed' }]);
+    assert.deepEqual(await access.query('DB_02', 'SELECT generation FROM _laravel_d1_buckets'), [{ generation: 2 }]);
+
+    // Retire the only local Worker with admission still closed. Only after
+    // quiescence can the operator remove this specific abandoned request.
+    await app.update(revision(coordinated, 12));
+    const current = moveAccess(await app.env());
+    assert.deepEqual(await current.query('DIRECTORY',
+        "DELETE FROM _fixture_requests WHERE id = 'orphan' RETURNING id"), [{ id: 'orphan' }]);
+    assert.equal(await resumeCoordinated(current, JSON.parse(JSON.stringify(plan))), 'active');
+    assert.deepEqual((await (await app.find('retry')).json()).data, { id: 'retry' });
+});
+
+test('coordinated bucket setup refuses prepared mode before creating admission state', async t => {
+    const { app, env } = await preparedFixture(t);
+    await assert.rejects(planCoordinated(app, moveAccess(env), 'DB_03'), /Prepared deployments require/);
+    assert.deepEqual(await env.DIRECTORY.prepare("SELECT name FROM sqlite_schema WHERE name = '_fixture_move'").raw(), []);
+    assert.deepEqual(await env.DB_02.prepare('SELECT generation FROM _laravel_d1_buckets').raw(), [[2]]);
+});
+
+for (const size of [2, 10, 100]) {
+    test('coordinated bucket switch serves 30k rows from ' + size + ' shards', { timeout: 120000 }, async t => {
+        const config = sizedBuckets(size + 1);
+        const spare = config.vars.D1_TABLE_SHARDS.bindings.pop();
+        const app = await comparisonFixture(t, config);
+        await compareCoordinated(t, await singleFixture(t), app, config, spare);
+    });
+}
+
+test('coordinated bucket rollout retires the old prepared revision and prepares the expanded layout', async t => {
+    const config = bucketConfig();
+    config.d1_databases = expanded.d1_databases;
+    const app = await start(t, config);
+    assert.deepEqual(await allIncidents(app), []);
+    const initialEnv = await app.env();
+    await reportColumns(initialEnv.DB_01);
+    await reportColumns(initialEnv.DB_02);
+    await app.update(withTotals(config, true));
+    assert.equal((await app.insert('retry')).status, 200);
+
+    const normal = withTotals(config);
+    await app.update(normal);
+    const previous = await prepareDeployment(app, localQueries(await app.env()), normal.vars.D1_TABLE_SHARDS);
+    const prepared = structuredClone(normal);
+    prepared.vars.D1_TABLE_SHARDS.prepared = previous.manifest;
+    await app.update(prepared);
+    assert.deepEqual(await (await app.find('retry')).json(), { id: 'retry' });
+
+    await app.update(revision(normal, 1));
+    const operator = moveAccess(await app.env());
+    await assert.rejects(planCoordinated(app, operator, 'DB_03'), /Retire the current deployment/);
+    await assert.rejects(retirePrepared(operator.query, 'stale'), /Prepared revision not retired/);
+    await retirePrepared(operator.query, previous.manifest.revision);
+    const plan = await planCoordinated(app, operator, 'DB_03');
+    const interrupted = loseAcknowledgement(operator, 'CREATE TABLE IF NOT EXISTS _fixture_move');
+    await assert.rejects(enableCoordinated(interrupted, plan), /Lost batch acknowledgement/);
+    await enableCoordinated(operator, JSON.parse(JSON.stringify(plan)));
+    const stable = measuredConfig(structuredClone(normal));
+    stable.vars.TEST_BUCKET_MOVE = plan.admission;
+    await app.update(stable);
+
+    const access = moveAccess(await app.env());
+    await assert.rejects(retireCoordinated(access.query, plan.admission.token), /Move not retired/);
+    assert.equal(await resumeCoordinated(access, plan), 'active');
+    assert.deepEqual((await (await app.find('retry')).json()).data, { id: 'retry' });
+
+    const next = withTotals(bucketConfig(expanded));
+    await app.update(next);
+    const query = localQueries(await app.env());
+    const topology = next.vars.D1_TABLE_SHARDS;
+    await assert.rejects(prepareDeployment(app, query, topology), /Retire the current deployment/);
+    await assert.rejects(retireCoordinated(query, 'stale'), /Move not retired/);
+    await retireCoordinated(query, plan.admission.token);
+    const current = await prepareDeployment(app, query, topology);
+    topology.prepared = current.manifest;
+    await app.update(next);
+    assert.deepEqual(await (await app.find('retry')).json(), { id: 'retry' });
+    assert.equal(await (await app.post('/api/reports/delete-table/retry')).json(), 1);
+    assert.deepEqual(await reportResponse(app, 'counts'), [0, 0, 0, 0]);
+});
+
+test('coordinated bucket admission times out before dispatch when the operator stops', { timeout: 35000 }, async t => {
+    const { app, plan, access, env } = await coordinatedFixture(t);
+    const interrupted = loseAcknowledgement(access, "UPDATE _fixture_move SET phase = 'closed'");
+    await assert.rejects(resumeCoordinated(interrupted, plan), /Lost statement acknowledgement/);
+
+    const blocked = await app.insert('test');
+    assert.equal(blocked.status, 503);
+    const stats = await blocked.json();
+    assert.ok(stats.waits > 0 && stats.waits <= 150);
+    assert.deepEqual(stats.writes.filter(write => write.sql.startsWith('insert or abort')), []);
+    assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _fixture_requests').raw(), []);
+
+    assert.equal(await resumeCoordinated(access, plan), 'active');
+    assert.equal((await (await app.find('test')).json()).data, null);
+});
+
+test('coordinated bucket copy rejects unrecognized provisional data before switching', async t => {
+    const { plan, access, env } = await coordinatedFixture(t);
+    const blocked = loseAcknowledgement(access, "UPDATE _fixture_move SET phase = 'closed'");
+    await assert.rejects(resumeCoordinated(blocked, plan), /Lost statement acknowledgement/);
+    await env.DB_03.prepare("UPDATE incidents SET title = 'conflict' WHERE id = 'retry'").run();
+
+    await assert.rejects(resumeCoordinated(access, plan), /Conflicting provisional row/);
+    assert.deepEqual(await ids(env.DB_02), [['retry']]);
+    assert.deepEqual(await access.query('DIRECTORY', 'SELECT phase FROM _fixture_move'), [{ phase: 'closed' }]);
+    assert.deepEqual(await env.DB_03.prepare("SELECT title FROM incidents WHERE id = 'retry'").raw(), [['conflict']]);
+});
