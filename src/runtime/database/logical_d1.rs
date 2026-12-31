@@ -196,6 +196,7 @@ async fn prepare_shards(
                 buckets::validate_published(
                     database.database(),
                     marker,
+                    index,
                     &owner,
                     layout.initial_shards,
                     published_count,
@@ -325,13 +326,17 @@ impl LogicalTable {
             Operation::Find(key) => self.find_target(key).await?,
             Operation::Insert(key) => self.insert_target(key).await?,
         };
+        let fence = match operation {
+            Operation::Insert(key) if buckets => Some(self.write_guard(key)),
+            _ => None,
+        };
         if inserting {
             // Override schema-level REPLACE policies, including on concurrent retries.
             statement.sql = statement
                 .sql
                 .replacen("insert into ", "insert or abort into ", 1);
-            if buckets {
-                self.fence_insert(&mut statement)?;
+            if let Some(condition) = fence {
+                Self::fence_insert(&mut statement, &condition)?;
             }
         } else {
             // The column can default to NOCASE even with a BINARY key index.
@@ -392,11 +397,15 @@ impl LogicalTable {
     }
 
     async fn verified_owner(&self, shard: &Shard) -> Result<String, DatabaseError> {
+        self.owner_with_guard(shard, &self.generation_predicate())
+            .await
+    }
+
+    async fn owner_with_guard(&self, shard: &Shard, guard: &str) -> Result<String, DatabaseError> {
         shard.query.database()
             .prepare(format!(
                 "SELECT owner FROM _laravel_d1_identity JOIN _laravel_d1_owner USING (singleton)
-                 WHERE singleton = 1 AND binding = ?1 AND identity = ?2 AND partition_key IS NULL{}",
-                self.generation_predicate()
+                 WHERE singleton = 1 AND binding = ?1 AND identity = ?2 AND partition_key IS NULL{guard}"
             ))
             .bind(&[
                 shard.identity.binding.as_str().into(),

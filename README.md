@@ -314,6 +314,11 @@ exclusive access throughout. It scans every row and holds the entire
 snapshot in the local process. Text with embedded NULs, unsafe integer
 priorities, additional tables and triggers are outside the fixture scope.
 There is no remote migration command or HTTP maintenance route.
+
+A separate local experiment enables `d1-bucket-move-fixture` to keep reads
+and unrelated writes available during the copy. Leave this feature off in
+applications. Publication can still interrupt every request, and global
+scans must wait for cleanup.
 See the [100-shard workerd comparison](tests/fixtures/worker-d1/COMPARISON.md)
 for reproducible call counts, storage measurements and expansion costs.
 

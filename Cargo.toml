@@ -22,6 +22,8 @@ inertia-ssr = ["laravel-rust/inertia", "dep:inertia", "dep:serde", "dep:serde-wa
 vite = ["dep:minijinja", "dep:serde_json", "laravel-rust/minijinja"]
 vite-build = ["laravel-workers-build/vite-build"]
 d1-database = ["dep:serde", "dep:serde-wasm-bindgen", "dep:wasm-bindgen", "dep:js-sys", "laravel-rust/database-external-sqlite", "worker/d1"]
+# Local workerd experiment. Never enabled by d1-database itself.
+d1-bucket-move-fixture = ["d1-database"]
 do-database = ["dep:serde", "dep:serde-wasm-bindgen", "dep:wasm-bindgen", "laravel-rust/database-external-sqlite"]
 r2-storage = []
 email = []

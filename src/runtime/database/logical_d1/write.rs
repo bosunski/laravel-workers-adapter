@@ -117,10 +117,12 @@ impl LogicalTable {
         if self.topology.routing == Routing::BucketsV1 {
             let target = self.bucket_target(key).await?;
             self.reject_cascade(target, deleting).await?;
-            statement.sql.push_str(&self.generation_predicate());
+            let condition = self.write_guard(key);
+            statement.sql.push_str(" AND ");
+            statement.sql.push_str(&condition);
             let response = target.query.execute(statement).await?;
             if response.rows_affected == 0 {
-                self.check_generation(target).await?;
+                super::buckets::check(target.query.database(), &condition).await?;
             }
             return Ok(response);
         }

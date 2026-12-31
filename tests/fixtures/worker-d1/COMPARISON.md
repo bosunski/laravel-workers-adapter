@@ -14,7 +14,7 @@ Use the repository toolchain, Node 24.22.3, worker-build 0.9.0 and Wrangler
 ```sh
 cd tests/fixtures/worker-d1
 worker-build --release
-node --test-name-pattern='compare fixed' logical.mjs "$(command -v wrangler)"
+node --test-name-pattern='compare fixed|bucket transition' logical.mjs "$(command -v wrangler)"
 ```
 
 The test uses temporary local workerd databases. It seeds the same 30,000
@@ -148,3 +148,49 @@ The baseline here includes the read optimizations above.
 
 Warm creates stayed at 10 calls, 64 rows read and 3 rows written for the
 measured key. Cold work still grows with the number of shards.
+
+## Serving requests during a bucket move
+
+The local D1 fixture enables `d1-bucket-move-fixture` for one expansion.
+Normal `d1-database` builds reject the negative generation used during
+copy. The two operators moved the same 306 IDs from 100 to 101 shards.
+
+| Operator | Calls | Statements | Rows read | Rows written | Plan bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Drained snapshot | 1,933 | 2,239 | 189,156 | 1,448 | 1,429,070 |
+| Serve during copy | 1,835 | 2,232 | 188,821 | 1,448 | 16,414 |
+
+The second plan retains metadata only. The operator still scans every
+source during planning, copy and cleanup, and holds the moving rows in
+memory. Counts include all returned D1 statement metadata, including 111
+batches in the second run. Request probes and restarts are separate.
+
+| Phase | Point reads | Writes | Global reads |
+| --- | --- | --- | --- |
+| Copy, original layout | Original shard | Unaffected keys only | Original layout |
+| Publication records disagree | Retry | Retry | Retry |
+| Published, expanded Worker | Current owner | Current owner | Retry until cleanup finishes |
+| Cleanup complete | Current owner | Current owner | Expanded layout |
+
+After the first 32 copies, a moving lookup used 11 calls and read 63 rows.
+An unrelated update used 11 calls, read 72 rows and wrote one. The deep
+page at offset 26,000 used 1,160 calls and read 118,897 rows. All three
+matched single D1. After expansion the same deep page used 1,169 calls and
+read 119,263 rows. Both reads wrote zero rows. The final ordered response
+matched all 30,000 records, including the concurrent update.
+
+Keep the same trusted `planTransition` result for every `resumeTransition`
+attempt. The operator fences each source before collecting the moving
+subset, verifies the unpublished copy and switches the first shard’s
+history and directory separately. An interrupted switch can block all
+requests until resumed. Old layouts fail after publication. Each source
+advances its generation and removes obsolete rows in one local batch.
+Recovery never copies over post-publication edits.
+
+Use one operator, fixed physical bindings, identical code and schema with
+all migrations applied, and only fixture adapter traffic. Restarts still
+run Laravel migration checks. Concurrent writes must also use short text
+IDs, nullable text titles without embedded NULs, and safe integer priorities.
+Each source’s cleanup must fit one batch. External changes, restores,
+concurrent operators and further expansions are unsupported. The local
+tests cannot establish a hosted cutover duration or continuous availability.

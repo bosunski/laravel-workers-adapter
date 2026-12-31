@@ -8,8 +8,8 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { localQueries, remoteQueries } from '../../../scripts/d1-placements.mjs';
 import { maintain } from '../../../scripts/d1/placements.mjs';
-import { planMove, resumeMove } from './buckets.mjs';
-import { compareLayouts } from './comparison.mjs';
+import { planMove, planTransition, resumeMove, resumeTransition } from './buckets.mjs';
+import { compareLayouts, compareTransition } from './comparison.mjs';
 
 const { createTestHarness, getPlatformProxy } = createRequire(realpathSync(process.argv[2]))('wrangler');
 const origin = 'https://shards.example';
@@ -2509,7 +2509,8 @@ function moveAccess(env) {
     };
 }
 
-async function moveFixture(t, config = bucketConfig()) {
+async function moveFixture(t, planner = planMove) {
+    const config = bucketConfig();
     config.d1_databases = expanded.d1_databases;
     const app = await start(t, config);
     assert.deepEqual(await allIncidents(app), []);
@@ -2522,24 +2523,34 @@ async function moveFixture(t, config = bucketConfig()) {
     }
     assert.equal((await app.post('/api/reports/update/retry')).status, 200);
     const access = moveAccess(env);
-    const plan = await planMove(access.query, 'DB_03');
+    const plan = await planner(access.query, 'DB_03');
     return { app, env, access, plan };
+}
+
+function loseAcknowledgement(access, stage) {
+    return {
+        async batch(binding, statements) {
+            const result = await access.batch(binding, statements);
+            if (statements[0][0].startsWith(stage)) {
+                throw new Error('Lost batch acknowledgement');
+            }
+            return result;
+        },
+        async query(binding, sql, ...args) {
+            const rows = await access.query(binding, sql, ...args);
+            if (sql.startsWith(stage)) {
+                throw new Error('Lost statement acknowledgement');
+            }
+            return rows;
+        },
+    };
 }
 
 test('bucket expansion fences the warm old Worker and resumes a lost copy acknowledgement', async t => {
     const { app, env, access, plan } = await moveFixture(t);
-    const interrupted = {
-        ...access,
-        async batch(binding, statements) {
-            const result = await access.batch(binding, statements);
-            if (statements[0][0].startsWith('INSERT INTO incidents')) {
-                throw new Error('Lost copy acknowledgement');
-            }
-            return result;
-        },
-    };
+    const interrupted = loseAcknowledgement(access, 'INSERT INTO incidents');
 
-    await assert.rejects(resumeMove(interrupted, plan), /Lost copy acknowledgement/);
+    await assert.rejects(resumeMove(interrupted, plan), /Lost batch acknowledgement/);
     assert.deepEqual(await ids(env.DB_03), [['A'], ['retry']]);
     assert.deepEqual(await ids(env.DB_02), [['incident-41'], ['retry']]);
     assert.equal((await app.get('/api/incidents')).status, 500);
@@ -2573,18 +2584,9 @@ for (const stage of ['DELETE FROM incidents', 'UPDATE _laravel_d1_layout', 'UPDA
     'UPDATE _laravel_d1_buckets SET generation = ?']) {
     test('bucket expansion resumes after ' + stage, async t => {
         const { app, access, plan } = await moveFixture(t);
-        const interrupted = {
-            ...access,
-            async query(binding, sql, ...args) {
-                const rows = await access.query(binding, sql, ...args);
-                if (sql.startsWith(stage)) {
-                    throw new Error('Lost acknowledgement');
-                }
-                return rows;
-            },
-        };
+        const interrupted = loseAcknowledgement(access, stage);
 
-        await assert.rejects(resumeMove(interrupted, plan), /Lost acknowledgement/);
+        await assert.rejects(resumeMove(interrupted, plan), /Lost statement acknowledgement/);
         assert.equal((await app.get('/api/incidents')).status, 500);
 
         assert.equal(await resumeMove(access, plan), 'active');
@@ -2630,6 +2632,8 @@ test('bucket expansion rejects embedded NULs before decoding fixture rows', asyn
     await env.DB_01.prepare("UPDATE incidents SET title = 'a' || char(0) || 'b'").run();
 
     await assert.rejects(planMove(access.query, 'DB_03'), /Unsupported fixture values/);
+    await assert.rejects(planTransition(access.query, 'DB_03'), /Unsupported fixture values/);
+    assert.deepEqual(await env.DB_01.prepare('SELECT generation FROM _laravel_d1_buckets').raw(), [[2]]);
 
     assert.deepEqual(await env.DB_01.prepare('SELECT hex(title) FROM incidents').raw(), [['610062'], ['610062']]);
 });
@@ -2667,6 +2671,20 @@ test('bucket expansion fences physical statements prepared by an old Worker', as
     assert.deepEqual(await ids(env.DB_03), [['retry']]);
 });
 
+async function comparisonFixture(t, config) {
+    config.vars.TEST_ROW_STATS = '1';
+    const app = await start(t, config);
+    return {
+        ...app,
+        restart: () => app.update(revision(config, 1)),
+        expand() {
+            const next = revision(config, 2);
+            next.vars.D1_TABLE_SHARDS.bindings.push('DB_101');
+            return app.update(next);
+        },
+    };
+}
+
 test('compare fixed buckets with verified placements and single D1 on 100 shards', { timeout: 180000 }, async t => {
     const single = measuredConfig(partitionsOnly());
     single.vars.TEST_SINGLE_DATABASE = '1';
@@ -2675,21 +2693,9 @@ test('compare fixed buckets with verified placements and single D1 on 100 shards
     const buckets = bucketConfig(directory);
     buckets.vars.TEST_TRACE_WRITES = '1';
 
-    async function fixture(config) {
-        config.vars.TEST_ROW_STATS = '1';
-        const app = await start(t, config);
-        return {
-            ...app,
-            restart: () => app.update(revision(config, 1)),
-            expand() {
-                const next = revision(config, 2);
-                next.vars.D1_TABLE_SHARDS.bindings.push('DB_101');
-                return app.update(next);
-            },
-        };
-    }
-
-    await compareLayouts(t, await fixture(single), await fixture(directory), await fixture(buckets), moveAccess);
+    await compareLayouts(t,
+        await comparisonFixture(t, single), await comparisonFixture(t, directory),
+        await comparisonFixture(t, buckets), moveAccess);
 });
 
 for (const [label, change] of [
@@ -2750,4 +2756,134 @@ test('cold bucket boot still applies pending Laravel migrations', async t => {
     assert.deepEqual(await ids(current.DB_01), [['incident-40']]);
     assert.deepEqual(await ids(current.DB_02), [['incident-41']]);
     assert.deepEqual(await current.DB_02.prepare('SELECT count(*) FROM migrations').raw(), [[1]]);
+});
+
+test('bucket transition keeps original reads and unrelated writes through copy and restart', async t => {
+    const { app, env, access, plan } = await moveFixture(t, planTransition);
+    const before = await allIncidents(app);
+    const page = await reportResponse(app, 'page-20');
+    const copy = loseAcknowledgement(access, 'INSERT INTO incidents');
+
+    await assert.rejects(resumeTransition(copy, plan), /Lost batch acknowledgement/);
+    assert.deepEqual(await ids(env.DB_03), [['A'], ['retry']]);
+    assert.deepEqual(await allIncidents(app), before);
+    assert.deepEqual(await reportResponse(app, 'page-20'), page);
+    assert.deepEqual(await (await app.find('retry')).json(), { id: 'retry' });
+    assert.equal((await app.insert('test')).status, 500);
+    assert.equal((await app.post('/api/reports/update-table/A')).status, 500);
+    assert.equal((await app.post('/api/reports/delete-table/retry')).status, 500);
+    assert.equal((await app.insert('new')).status, 200);
+
+    await app.update(revision(bucketConfig(expanded), 1));
+    assert.equal((await app.find('retry')).status, 500);
+    const original = bucketConfig();
+    original.d1_databases = expanded.d1_databases;
+    await app.update(revision(original, 2));
+    assert.deepEqual(await (await app.find('retry')).json(), { id: 'retry' });
+    assert.equal(await (await app.post('/api/reports/update-table/a')).json(), 1);
+    assert.equal(await (await app.post('/api/reports/delete-table/incident-41')).json(), 1);
+
+    const current = moveAccess(await app.env());
+    const history = loseAcknowledgement(current, 'UPDATE _laravel_d1_layout');
+    await assert.rejects(resumeTransition(history, plan), /Lost statement acknowledgement/);
+    assert.equal((await app.find('retry')).status, 500);
+    assert.equal((await app.insert('d')).status, 500);
+
+    const publish = loseAcknowledgement(current, 'UPDATE _laravel_d1_table_topologies');
+    await assert.rejects(resumeTransition(publish, plan), /Lost statement acknowledgement/);
+    assert.equal((await app.find('retry')).status, 500);
+    assert.equal((await app.post('/api/reports/delete-table/retry')).status, 500);
+
+    await app.update(bucketConfig(expanded));
+    assert.deepEqual(await (await app.find('retry')).json(), { id: 'retry' });
+    assert.equal(await (await app.post('/api/reports/update-table/retry')).json(), 1);
+    assert.equal(await (await app.post('/api/reports/delete-table/A')).json(), 1);
+    assert.equal((await app.insert('test')).status, 200);
+    assert.equal((await app.get('/api/incidents')).status, 500);
+
+    const active = await app.env();
+    const next = moveAccess(active);
+    const cleanup = loseAcknowledgement(next, 'UPDATE _laravel_d1_buckets');
+    await assert.rejects(resumeTransition(cleanup, plan), /Lost batch acknowledgement/);
+    assert.deepEqual(await ids(active.DB_02), [['new']]);
+    assert.deepEqual(await (await app.find('retry')).json(), { id: 'retry' });
+    assert.equal(await (await app.find('A')).json(), null);
+    assert.equal((await app.insert('d')).status, 200);
+    assert.equal((await app.get('/api/reports/page-20')).status, 500);
+    assert.equal((await app.get('/api/reports/counts')).status, 500);
+
+    assert.equal(await resumeTransition(next, JSON.parse(JSON.stringify(plan))), 'active');
+    assert.equal(await resumeTransition(next, plan), 'active');
+    assert.deepEqual(await allIncidents(app), ['a', 'd', 'new', 'retry', 'test'].map(id => ({ id })));
+    assert.deepEqual(await active.DB_01.prepare("SELECT title FROM incidents WHERE id = 'a'").raw(), [['reviewed']]);
+    assert.deepEqual(await active.DB_03.prepare('SELECT * FROM incidents ORDER BY id').raw(),
+        [['retry', 'reviewed', 7], ['test', null, 0]]);
+    assert.equal((await reportResponse(app, 'page-20')).total, 1);
+
+    await active.DB_02.prepare('UPDATE _laravel_d1_buckets SET generation = -2').run();
+    for (const path of ['incidents', 'reports/page-20', 'reports/counts']) {
+        assert.equal((await app.get('/api/' + path)).status, 500);
+    }
+});
+
+test('bucket transition rejects a moving lookup paused across atomic source cleanup', async t => {
+    const config = measuredConfig(bucketConfig());
+    config.d1_databases = expanded.d1_databases;
+    config.vars.TEST_PAUSE_LOOKUP = '1';
+    config.vars.TEST_TRACE_WRITES = '1';
+    config.vars.TEST_TRACE_SQL = '1';
+    const app = await start(t, config);
+    assert.equal((await app.insert('retry')).status, 200);
+    const env = await app.env();
+    await env.DB.prepare('CREATE TABLE paused (binding TEXT)').run();
+    await reportColumns(env.DB_01);
+    await reportColumns(env.DB_02);
+    const prepared = await (await app.post('/api/reports/update-table/retry')).json();
+    assert.equal(prepared.writes.length, 1);
+    const [{ binding, sql, params }] = prepared.writes;
+    const access = moveAccess(env);
+    const plan = await planTransition(access.query, 'DB_03');
+
+    const copy = loseAcknowledgement(access, 'INSERT INTO incidents');
+    await assert.rejects(resumeTransition(copy, plan), /Lost batch acknowledgement/);
+    const replay = await env[binding].prepare(sql).bind(...params).all();
+    assert.equal(replay.meta.changes, 0);
+    const lookup = app.get('/api/incidents/retry', { headers: { 'x-test-pause-lookup': '1' } });
+    await t.waitFor(async () => {
+        assert.deepEqual(await env.DB.prepare('SELECT binding FROM paused').raw(), [['DB_02']]);
+    }, { timeout: 5000 });
+
+    assert.equal(await resumeTransition(access, plan), 'active');
+    const response = await lookup;
+    assert.equal(response.status, 500);
+    const trace = await response.json();
+    assert.equal(trace.resumed, true);
+    assert.deepEqual(trace.queries.map(query => [query.binding, query.rows]), [['DB_02', 0]]);
+    assert.deepEqual(await ids(env.DB_03), [['retry']]);
+});
+
+test('bucket transition matches single D1 during 100 to 101 shard expansion', { timeout: 180000 }, async t => {
+    const single = measuredConfig(partitionsOnly());
+    single.vars.TEST_SINGLE_DATABASE = '1';
+    const buckets = bucketConfig(largeLayout(101));
+    buckets.vars.D1_TABLE_SHARDS.bindings.pop();
+
+    await compareTransition(t, await comparisonFixture(t, single), await comparisonFixture(t, buckets));
+});
+
+test('bucket transition takes the moving subset after fencing and rejects a conflicting copy', async t => {
+    const { app, access, env, plan } = await moveFixture(t, planTransition);
+    assert.equal((await app.insert('test')).status, 200);
+    assert.equal(await (await app.post('/api/reports/delete-table/A')).json(), 1);
+    const copy = loseAcknowledgement(access, 'INSERT INTO incidents');
+
+    await assert.rejects(resumeTransition(copy, plan), /Lost batch acknowledgement/);
+    assert.deepEqual(await ids(env.DB_03), [['retry'], ['test']]);
+
+    await env.DB_03.prepare("UPDATE incidents SET title = 'conflict' WHERE id = 'retry'").run();
+    await assert.rejects(resumeTransition(access, plan), /Unexpected destination row/);
+    assert.deepEqual(await (await app.find('retry')).json(), { id: 'retry' });
+    assert.equal((await app.post('/api/reports/delete-table/retry')).status, 500);
+    assert.equal((await app.insert('new')).status, 200);
+    assert.deepEqual(await env.DB_02.prepare("SELECT title FROM incidents WHERE id = 'retry'").raw(), [['resolved']]);
 });

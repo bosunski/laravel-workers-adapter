@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { maintain } from '../../../scripts/d1/placements.mjs';
-import { bucket, hashKey, planMove, resumeMove } from './buckets.mjs';
+import { bucket, hashKey, planMove, planTransition, resumeMove, resumeTransition } from './buckets.mjs';
 
 const rows = Array.from({ length: 30_000 }, (_, i) => ({
     id: String(i).padStart(6, '0'),
@@ -57,6 +57,39 @@ function measuredAccess(access) {
     };
 }
 
+// Operator queries run outside the Worker. Keep each .all() result until
+// its metadata has been accounted for, including each member of a batch.
+function moveMeter(env) {
+    const rows = { read: 0, written: 0, covered: 0 };
+    function observe(result) {
+        assert.equal(result.success, true);
+        assert.ok(Number.isSafeInteger(result.meta.rows_read));
+        assert.ok(Number.isSafeInteger(result.meta.rows_written));
+        rows.read += result.meta.rows_read;
+        rows.written += result.meta.rows_written;
+        rows.covered++;
+        return result.results;
+    }
+    const meter = measuredAccess({
+        async query(binding, sql, ...args) {
+            return observe(await env[binding].prepare(sql).bind(...args).all());
+        },
+        async batch(binding, statements) {
+            const results = await env[binding].batch(statements.map(([sql, ...args]) =>
+                env[binding].prepare(sql).bind(...args)));
+            results.forEach(observe);
+        },
+    });
+    return { ...meter, rows };
+}
+
+function reportMove(t, label, meter, plan) {
+    assert.equal(meter.counts.statements, meter.rows.covered);
+    t.diagnostic(label + ' ' + JSON.stringify({
+        ...meter.counts, ...meter.rows, planBytes: Buffer.byteLength(JSON.stringify(plan)),
+    }));
+}
+
 function calls(stats) {
     return Object.values(stats.calls).reduce((sum, number) => sum + number, 0);
 }
@@ -92,10 +125,10 @@ async function expandLayouts(t, directory, buckets, moveAccess, generation) {
     await audit(t, env, moveAccess(env), 'recover', generation);
     assert.deepEqual(await env.DB_101.prepare('SELECT count(*) FROM incidents').raw(), [[0]]);
 
-    const access = measuredAccess(moveAccess(await buckets.env()));
+    const access = moveMeter(await buckets.env());
     const plan = await planMove(access.query, 'DB_101');
     assert.equal(await resumeMove(access, plan), 'active');
-    t.diagnostic('bucket move ' + JSON.stringify({ ...access.counts, planBytes: Buffer.byteLength(JSON.stringify(plan)) }));
+    reportMove(t, 'bucket move', access, plan);
     await buckets.expand();
     await measure(t, 'bucket boot 101', buckets.get('/api/no-such-route'), 404);
     const current = await buckets.env();
@@ -238,4 +271,54 @@ export async function compareLayouts(t, single, directory, buckets, moveAccess) 
     assert.equal(updated.single.data, 1);
     await compare('expanded 30k', app => app.get('/api/reports/ordered'));
     await compare('expanded page', app => app.get('/api/reports/page-20'));
+}
+
+export async function compareTransition(t, single, buckets) {
+    async function compare(label, request, captured) {
+        const ordinary = await measure(t, label + ' single', request(single));
+        const fixed = await measure(t, label + ' buckets', captured ?? request(buckets));
+        assert.deepEqual(fixed.data, ordinary.data, label);
+        return fixed.data;
+    }
+
+    await compare('setup', app => app.get('/api/incidents'));
+    const env = await buckets.env();
+    await seed((await single.env()).DB, rows);
+    await seedShards(env, bucket);
+    const moved = rows.filter(row => bucket(row.id) >= 16_384 - Math.floor(16_384 / 101));
+    assert.equal(moved.length, 306);
+    const moving = moved[0].id;
+    const stable = rows.find(row => bucket(row.id) < 16_384 - Math.floor(16_384 / 101)).id;
+    const deep = app => app.get('/api/reports/page-20?page=1301');
+    const lookup = app => app.find(moving);
+    const update = app => app.post('/api/reports/update-table/' + stable);
+    const access = moveMeter(env);
+    const plan = await planTransition(access.query, 'DB_101');
+    const captured = [];
+    const duringCopy = {
+        ...access,
+        async batch(binding, statements) {
+            await access.batch(binding, statements);
+            if (captured.length === 0 && statements[0][0].startsWith('INSERT INTO incidents')) {
+                captured.push(await lookup(buckets), await deep(buckets), await update(buckets));
+            }
+        },
+    };
+
+    assert.equal(await resumeTransition(duringCopy, plan), 'active');
+    assert.equal(captured.length, 3);
+    assert.deepEqual(await compare('copy find', lookup, captured[0]), { id: moving });
+    await compare('copy deep', deep, captured[1]);
+    assert.equal(await compare('copy update', update, captured[2]), 1);
+    reportMove(t, 'transition', access, plan);
+    assert.deepEqual(await env.DB_101.prepare('SELECT id FROM incidents ORDER BY id').raw(),
+        moved.map(row => [row.id]));
+
+    await buckets.expand();
+    await measure(t, 'transition boot 101', buckets.get('/api/no-such-route'), 404);
+    assert.deepEqual(await compare('active find', lookup), { id: moving });
+    assert.equal(await compare('active update', update), 1);
+    await compare('active deep', deep);
+    const all = await compare('active ordered', app => app.get('/api/reports/ordered'));
+    assert.equal(all.length, 30000);
 }

@@ -78,6 +78,9 @@ function statementProxy(statement, sql, binding, params = []) {
                     if (stats.writes && /^\s*(insert|update|delete|replace)\b/i.test(sql)) {
                         stats.writes.push({ binding, sql, params });
                     }
+                    if (stats.pauseLookup && property === 'raw' && sql.includes(' from `incidents`')) {
+                        await stats.pauseLookup(binding);
+                    }
                     const result = await target[property](...args);
                     if (stats.interrupt && sql.startsWith(stats.interrupt)) {
                         stats.interrupted = true;
@@ -147,6 +150,20 @@ export default {
         const interruption = request.headers.get('x-test-interrupt');
         if (interruption) {
             stats.interrupt = acknowledgements.get(interruption);
+        }
+        if (env.TEST_PAUSE_LOOKUP && request.headers.has('x-test-pause-lookup')) {
+            stats.pauseLookup = async binding => {
+                await env.DB.prepare('INSERT INTO paused VALUES (?)').bind(binding).run();
+                const deadline = Date.now() + 10000;
+                const fence = env[binding].prepare('SELECT generation FROM _laravel_d1_buckets');
+                while (await fence.first('generation') !== 3) {
+                    if (Date.now() > deadline) {
+                        throw new Error('Lookup did not resume');
+                    }
+                    await scheduler.wait(10);
+                }
+                stats.resumed = true;
+            };
         }
         if (env.TEST_TRACE_WRITES) {
             stats.writes = [];

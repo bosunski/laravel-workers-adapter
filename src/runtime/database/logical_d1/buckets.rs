@@ -22,6 +22,7 @@ pub(super) fn check_layout(layout: &Layout, count: usize) -> Result<(), Database
 pub(super) async fn validate_published(
     database: &D1Database,
     marker: &ShardMarker,
+    index: usize,
     owner: &str,
     base: usize,
     generation: usize,
@@ -31,7 +32,7 @@ pub(super) async fn validate_published(
             "SELECT 1 AS ready FROM _laravel_d1_identity JOIN _laravel_d1_owner USING (singleton)
          WHERE singleton = 1 AND binding = ?1 AND identity = ?2 AND owner = ?3
            AND partition_key IS NULL AND {}",
-            guard(base, generation)
+            guard(base, generation, index < base)
         ))
         .bind(&[
             marker.binding.as_str().into(),
@@ -69,7 +70,7 @@ pub(super) async fn initialize(database: &D1Database, base: usize) -> Result<(),
         ])
         .await
         .map_err(binding_error)?;
-    check(database, base, base).await
+    check(database, &guard(base, base, false)).await
 }
 
 // A missing publication or a data-seeding migration must never turn
@@ -86,16 +87,24 @@ pub(super) async fn require_empty(database: &D1Database, table: &str) -> Result<
     Ok(())
 }
 
-fn guard(base: usize, generation: usize) -> String {
+// A negative base marks a source that is copying its final bucket range.
+// Older builds require a positive generation and cannot write through it.
+// The destination always requires its own positive generation.
+fn guard(base: usize, generation: usize, allow_copy: bool) -> String {
+    let condition = if cfg!(feature = "d1-bucket-move-fixture") && allow_copy {
+        format!("generation IN ({generation}, -{base})")
+    } else {
+        format!("generation = {generation}")
+    };
     format!(
         "EXISTS (SELECT 1 FROM _laravel_d1_buckets
-        WHERE singleton = 1 AND base = {base} AND generation = {generation})"
+        WHERE singleton = 1 AND base = {base} AND {condition})"
     )
 }
 
-async fn check(database: &D1Database, base: usize, generation: usize) -> Result<(), DatabaseError> {
+pub(super) async fn check(database: &D1Database, condition: &str) -> Result<(), DatabaseError> {
     let ready = database
-        .prepare(format!("SELECT {} AS ready", guard(base, generation)))
+        .prepare(format!("SELECT {condition} AS ready"))
         .first::<u32>(Some("ready"))
         .await
         .map_err(binding_error)?;
@@ -106,20 +115,40 @@ async fn check(database: &D1Database, base: usize, generation: usize) -> Result<
 }
 
 impl LogicalTable {
+    fn read_guard(&self, shard: &Shard) -> String {
+        let source = self.shards.len() == self.initial_shards
+            || self.shards[self.initial_shards].identity != shard.identity;
+        guard(self.initial_shards, self.shards.len(), source)
+    }
+
+    // An expanded scan cannot include any source with obsolete copies.
     pub(super) fn generation_predicate(&self) -> String {
         match self.topology.routing {
             Routing::Directory => String::new(),
-            Routing::BucketsV1 => format!(" AND {}", guard(self.initial_shards, self.shards.len())),
+            Routing::BucketsV1 => {
+                let base = self.initial_shards;
+                let count = self.shards.len();
+                format!(" AND {}", guard(base, count, count == base))
+            }
         }
     }
 
     pub(super) async fn check_generation(&self, shard: &Shard) -> Result<(), DatabaseError> {
-        check(
-            shard.query.database(),
-            self.initial_shards,
-            self.shards.len(),
-        )
-        .await
+        check(shard.query.database(), &self.read_guard(shard)).await
+    }
+
+    async fn point_owner(&self, shard: &Shard) -> Result<String, DatabaseError> {
+        self.owner_with_guard(shard, &format!(" AND {}", self.read_guard(shard)))
+            .await
+    }
+
+    fn moves(&self, bucket: usize) -> bool {
+        bucket >= BUCKETS - BUCKETS / (self.initial_shards + 1)
+    }
+
+    pub(super) fn write_guard(&self, key: &str) -> String {
+        let moving = self.moves(stable_hash(key) % BUCKETS);
+        guard(self.initial_shards, self.shards.len(), !moving)
     }
 
     pub(super) async fn bucket_target(&self, key: &str) -> Result<&Shard, DatabaseError> {
@@ -127,8 +156,7 @@ impl LogicalTable {
         let bucket = stable_hash(key) % BUCKETS;
         // The only supported expansion transfers the last complete share
         // of buckets to one appended database. Other IDs keep their owners.
-        let moved = self.shards.len() > self.initial_shards
-            && bucket >= BUCKETS - BUCKETS / self.shards.len();
+        let moved = self.shards.len() > self.initial_shards && self.moves(bucket);
         let index = if moved {
             self.initial_shards
         } else {
@@ -136,7 +164,7 @@ impl LogicalTable {
         };
         let target = &self.shards[index];
         let database = target.query.database();
-        let owner = self.verified_owner(target).await?;
+        let owner = self.point_owner(target).await?;
         self.directory
             .verify_owner(&owner)
             .await
@@ -146,7 +174,7 @@ impl LogicalTable {
             .map_err(binding_error)?;
         let first = &self.shards[0];
         if first.identity != target.identity
-            && (self.verified_owner(first).await? != owner
+            && (self.point_owner(first).await? != owner
                 || validated_schema(first.query.database(), &self.topology)
                     .await
                     .map_err(binding_error)?
@@ -158,8 +186,8 @@ impl LogicalTable {
     }
 
     pub(super) fn fence_insert(
-        &self,
         statement: &mut SqliteStatement,
+        condition: &str,
     ) -> Result<(), DatabaseError> {
         // Only the validated, single-row VALUES form reaches this branch.
         // Keep RETURNING and the local fence in the same statement.
@@ -170,10 +198,7 @@ impl LogicalTable {
         let (values, returning) = values
             .split_once(')')
             .ok_or_else(|| binding_error("Invalid D1 bucket values"))?;
-        statement.sql = format!(
-            "{columns}) select {values} where {}{returning}",
-            guard(self.initial_shards, self.shards.len())
-        );
+        statement.sql = format!("{columns}) select {values} where {condition}{returning}");
         Ok(())
     }
 }

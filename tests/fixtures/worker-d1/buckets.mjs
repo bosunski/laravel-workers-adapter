@@ -1,5 +1,5 @@
-// Offline experiment for the local incidents fixture only. One operator owns
-// the drained databases. Keep the serialized plan until activation succeeds.
+// Local incidents fixture only. Keep the trusted plan until activation.
+// One operator, immutable code and schema, no external writes or restores.
 import assert from 'node:assert/strict';
 
 const buckets = 16_384;
@@ -104,9 +104,7 @@ async function checkShard(query, marker, plan) {
 
 const tables = "SELECT name FROM sqlite_schema WHERE name != '_cf_KV' AND name NOT GLOB 'sqlite_*'";
 
-// The local operator keeps the complete original dataset outside D1.
-// The plan is trusted and must survive the entire maintenance window.
-export async function planMove(query, destination) {
+async function preparePlan(query, destination, snapshot) {
     const { shards, owner } = await publication(query);
     const layout = JSON.parse(shards);
     const base = layout.shards.length;
@@ -121,17 +119,25 @@ export async function planMove(query, destination) {
     const next = { ...layout, shards: [...layout.shards, appended], published_sizes: [base, base + 1] };
     const plan = {
         original: shards, expanded: JSON.stringify(next), owner, base,
-        schema: await schema(query, first), sources: [],
+        schema: await schema(query, first),
     };
     for (const [index, marker] of layout.shards.entries()) {
         assert.equal(await checkShard(query, marker, plan), base);
-        const rows = await records(query, marker.binding);
-        for (const row of rows) {
-            assert.equal(bucket(row.id) % base, index, 'Misplaced source row');
-        }
-        plan.sources.push(rows);
+        const rows = await sourceRows(query, marker, index, base);
+        snapshot?.push(rows);
     }
     return plan;
+}
+
+export function planTransition(query, destination) {
+    return preparePlan(query, destination);
+}
+
+// Offline only. Keep the complete snapshot with all writers drained.
+export async function planMove(query, destination) {
+    const sources = [];
+    const plan = await preparePlan(query, destination, sources);
+    return { ...plan, sources };
 }
 
 async function provision(batch, marker, plan) {
@@ -151,11 +157,25 @@ function byId(rows) {
     return new Map(rows.map(row => [row.id, row]));
 }
 
-async function transfer(query, batch, plan, layout, destination, moving) {
+async function verifiedCopy(query, destination, moving) {
     const copied = byId(await records(query, destination));
     for (const [id, row] of copied) {
         assert.deepEqual(row, moving.get(id), 'Unexpected destination row');
     }
+    return copied;
+}
+
+async function copyRemaining(query, batch, destination, moving, copied) {
+    const remaining = [...moving.values()].filter(row => !copied.has(row.id));
+    for (let start = 0; start < remaining.length; start += 32) {
+        await batch(destination, remaining.slice(start, start + 32).map(row =>
+            ['INSERT INTO incidents VALUES (?, ?, ?)', row.id, row.title, row.priority]));
+    }
+    assert.deepEqual(byId(await records(query, destination)), moving, 'Incomplete bucket copy');
+}
+
+async function transfer(query, batch, plan, layout, destination, moving) {
+    const copied = await verifiedCopy(query, destination, moving);
 
     // Only resume a deletion if the exact row already exists at the target.
     for (const [index, { binding }] of layout.shards.entries()) {
@@ -169,12 +189,7 @@ async function transfer(query, batch, plan, layout, destination, moving) {
         }
     }
 
-    const remaining = [...moving.values()].filter(row => !copied.has(row.id));
-    for (let start = 0; start < remaining.length; start += 32) {
-        await batch(destination, remaining.slice(start, start + 32).map(row =>
-            ['INSERT INTO incidents VALUES (?, ?, ?)', row.id, row.title, row.priority]));
-    }
-    assert.deepEqual(byId(await records(query, destination)), moving, 'Incomplete bucket copy');
+    await copyRemaining(query, batch, destination, moving, copied);
 
     for (const [index, { binding }] of layout.shards.entries()) {
         const ids = plan.sources[index].filter(row => moving.has(row.id)).map(row => row.id);
@@ -183,6 +198,15 @@ async function transfer(query, batch, plan, layout, destination, moving) {
             await query(binding, 'DELETE FROM incidents WHERE id IN (' + keys.map(() => '?').join(',') + ')', ...keys);
         }
     }
+}
+
+async function publish(query, first, plan) {
+    await query(first, 'UPDATE _laravel_d1_layout SET layout = ?, shard_count = ? WHERE layout = ?',
+        plan.expanded, plan.base + 1, plan.original);
+    assert.equal(await history(query, first), plan.expanded);
+    await query('DIRECTORY', 'UPDATE _laravel_d1_table_topologies SET shards = ? WHERE connection = ? AND shards = ?',
+        plan.expanded, namespace, plan.original);
+    assert.deepEqual(await publication(query), { shards: plan.expanded, owner: plan.owner });
 }
 
 export async function resumeMove({ query, batch }, plan) {
@@ -236,12 +260,7 @@ export async function resumeMove({ query, batch }, plan) {
     assert.ok(target === 0 || (published && target === generation));
 
     if (!published) {
-        await query(first, 'UPDATE _laravel_d1_layout SET layout = ?, shard_count = ? WHERE layout = ?',
-            plan.expanded, generation, plan.original);
-        assert.equal(await history(query, first), plan.expanded);
-        await query('DIRECTORY', 'UPDATE _laravel_d1_table_topologies SET shards = ? WHERE connection = ? AND shards = ?',
-            plan.expanded, namespace, plan.original);
-        assert.deepEqual(await publication(query), { shards: plan.expanded, owner });
+        await publish(query, first, plan);
     }
 
     // The first shard opens last. Never re-fence a completed generation.
@@ -249,6 +268,100 @@ export async function resumeMove({ query, batch }, plan) {
         const opened = await query(binding, `UPDATE _laravel_d1_buckets SET generation = ?1
             WHERE generation IN (0, ?1) RETURNING generation`, generation);
         assert.deepEqual(opened, [{ generation }]);
+    }
+    return 'active';
+}
+
+// The moving subset is immutable only after the last source is fenced.
+// Unrelated writes may change between cursor reads and must never be replayed.
+async function movingRows(query, marker, index, base) {
+    const cutoff = buckets - Math.floor(buckets / (base + 1));
+    const rows = await sourceRows(query, marker, index, base);
+    return rows.filter(row => bucket(row.id) >= cutoff);
+}
+
+async function sourceRows(query, marker, index, base) {
+    const rows = await records(query, marker.binding);
+    for (const row of rows) {
+        assert.equal(bucket(row.id) % base, index, 'Misplaced source row');
+    }
+    return rows;
+}
+
+async function stageTransition({ query, batch }, plan, sources, destination) {
+    const { base } = plan;
+    for (const { binding } of sources) {
+        const fenced = await query(binding, `UPDATE _laravel_d1_buckets SET generation = ?1
+            WHERE generation IN (?1, ?2) RETURNING generation`, -base, base);
+        assert.deepEqual(fenced, [{ generation: -base }]);
+    }
+
+    const rows = [];
+    for (const [index, marker] of sources.entries()) {
+        rows.push(...await movingRows(query, marker, index, base));
+    }
+
+    const { binding } = destination;
+    if ((await query(binding, tables)).length === 0) {
+        await provision(batch, destination, plan);
+    }
+    const current = await checkShard(query, destination, plan);
+    assert.ok(current === 0 || current === base + 1);
+    const moving = byId(rows);
+    const copied = await verifiedCopy(query, binding, moving);
+    await copyRemaining(query, batch, binding, moving, copied);
+
+    const opened = await query(binding, `UPDATE _laravel_d1_buckets SET generation = ?1
+        WHERE generation IN (0, ?1) RETURNING generation`, base + 1);
+    assert.deepEqual(opened, [{ generation: base + 1 }]);
+    await publish(query, sources[0].binding, plan);
+}
+
+async function retireSource({ query, batch }, marker, index, base) {
+    const rows = await movingRows(query, marker, index, base);
+    const statements = [[
+        'UPDATE _laravel_d1_buckets SET generation = ? WHERE generation = ?', base + 1, -base,
+    ]];
+    for (let start = 0; start < rows.length; start += 90) {
+        const keys = rows.slice(start, start + 90).map(row => row.id);
+        statements.push(['DELETE FROM incidents WHERE id IN (' + keys.map(() => '?').join(',') + ')', ...keys]);
+    }
+    // The local generation and obsolete copies change atomically. An old
+    // lookup that misses a removed row must also fail its generation check.
+    await batch(marker.binding, statements);
+}
+
+// During copy the original layout serves reads and non-moving writes.
+// Once published, never replay a snapshot over new authoritative writes.
+export async function resumeTransition(access, plan) {
+    const { query } = access;
+    const { base } = plan;
+    const sources = JSON.parse(plan.original).shards;
+    const destination = JSON.parse(plan.expanded).shards.at(-1);
+    const { shards, owner } = await publication(query);
+    assert.equal(owner, plan.owner);
+    assert.ok(shards === plan.original || shards === plan.expanded, 'Publication changed');
+    const published = shards === plan.expanded;
+    const recorded = await history(query, sources[0].binding);
+    assert.ok(recorded === plan.expanded || (!published && recorded === plan.original));
+
+    const pending = [];
+    for (const [index, marker] of sources.entries()) {
+        const generation = await checkShard(query, marker, plan);
+        assert.ok(generation === -base || generation === (published ? base + 1 : base));
+        if (generation !== base + 1) {
+            pending.push(index);
+        }
+    }
+
+    if (published) {
+        assert.equal(await checkShard(query, destination, plan), base + 1);
+    } else {
+        await stageTransition(access, plan, sources, destination);
+    }
+
+    for (const index of pending.reverse()) {
+        await retireSource(access, sources[index], index, base);
     }
     return 'active';
 }
