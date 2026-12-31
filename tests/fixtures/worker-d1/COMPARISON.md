@@ -194,3 +194,36 @@ IDs, nullable text titles without embedded NULs, and safe integer priorities.
 Each source’s cleanup must fit one batch. External changes, restores,
 concurrent operators and further expansions are unsupported. The local
 tests cannot establish a hosted cutover duration or continuous availability.
+
+## Transactional totals
+
+Run the command above with `--test-name-pattern='bucket totals'`. The local
+fixture adds `"totals": {"column":"priority","minimum":2,"install":true}`
+to the bucket configuration after the column exists. Drain all traffic
+while installing, then omit `install`. Each shard installs the table, three
+triggers and initial counts in one batch. Retry an interrupted setup with
+the identical configuration. A missing counter or changed trigger fails
+validation. The normal adapter still requires a trigger-free table.
+
+The accelerated counts cover all rows and the exact bound integer predicate
+`priority >= 2`. Other thresholds, compound filters and ordered windows
+keep the scan. A NULL priority contributes only to the overall total. The
+counters track invalid keys separately for each set. These are local exact
+counts with the existing cross-shard consistency limits.
+
+| Shards | Page 1 reads | Offset 26,000 reads | Three window counts | Window counts on empty shards with totals |
+| --- | ---: | ---: | ---: | ---: |
+| 2 | 30,264 → 336 | 65,968 → 36,412 | 90,276 → 384 | 384 |
+| 10 | 31,008 → 1,272 | 83,273 → 55,553 | 90,924 → 1,320 | 1,320 |
+| 100 | 39,378 → 11,802 | 118,897 → 102,661 | 98,214 → 11,850 | 11,850 |
+
+Calls stayed the same and these reads wrote zero rows. The four mixed
+counts on 100 shards still read 54,179 rows, down from 79,331. Boot with
+installation used 815 calls, read 38,347 rows and wrote 600. A warm create
+used 10 calls, read 89 instead of 64 rows and wrote four instead of three.
+Keyed update and delete each used 11 calls, read 102 instead of 72 rows
+and wrote two instead of one. Trigger validation adds work to every probe.
+
+Use only adapter writes. Direct counter edits, restores, replacement writes,
+schema changes and changing the threshold require a separate offline audit
+and rebuild. This fixture has no automatic repair or counter migration.

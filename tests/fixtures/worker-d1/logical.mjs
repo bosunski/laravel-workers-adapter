@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { localQueries, remoteQueries } from '../../../scripts/d1-placements.mjs';
 import { maintain } from '../../../scripts/d1/placements.mjs';
 import { planMove, planTransition, resumeMove, resumeTransition } from './buckets.mjs';
-import { compareLayouts, compareTransition } from './comparison.mjs';
+import { compareLayouts, compareTotals, compareTransition } from './comparison.mjs';
 
 const { createTestHarness, getPlatformProxy } = createRequire(realpathSync(process.argv[2]))('wrangler');
 const origin = 'https://shards.example';
@@ -2886,4 +2886,129 @@ test('bucket transition takes the moving subset after fencing and rejects a conf
     assert.equal((await app.post('/api/reports/delete-table/retry')).status, 500);
     assert.equal((await app.insert('new')).status, 200);
     assert.deepEqual(await env.DB_02.prepare("SELECT title FROM incidents WHERE id = 'retry'").raw(), [['resolved']]);
+});
+
+function withTotals(config, install = false) {
+    const next = structuredClone(config);
+    next.vars.D1_TABLE_SHARDS.totals = { column: 'priority', minimum: 2, install };
+    return next;
+}
+
+async function totalsFixture(t) {
+    const config = bucketConfig();
+    const app = await start(t, config);
+    assert.deepEqual(await allIncidents(app), []);
+    const env = await app.env();
+    for (const db of [env.DB_01, env.DB_02]) {
+        await db.prepare('ALTER TABLE incidents ADD COLUMN title TEXT').run();
+        await db.prepare('ALTER TABLE incidents ADD COLUMN priority INTEGER DEFAULT 0').run();
+    }
+    await env.DB_01.prepare("INSERT INTO incidents VALUES ('a', null, 2)").run();
+    await env.DB_02.prepare("INSERT INTO incidents VALUES ('retry', 'low', null)").run();
+
+    await app.update(withTotals(config, true));
+    assert.deepEqual(await reportResponse(app, 'counts'), [2, 1, 0, 0]);
+    await app.update(withTotals(config));
+    assert.equal((await reportResponse(app, 'page-20')).total, 1);
+    return { app, env: await app.env() };
+}
+
+test('bucket totals preserve Laravel affected rows and account for threshold crossings', async t => {
+    const { app, env } = await totalsFixture(t);
+    assert.equal((await app.insert('incident-41')).status, 200);
+    assert.equal((await app.insert('incident-41')).status, 500);
+    assert.deepEqual(await reportResponse(app, 'counts'), [3, 1, 0, 0]);
+
+    assert.deepEqual(await (await app.post('/api/reports/update/incident-41')).json(),
+        { id: 'incident-41', title: 'resolved', priority: 7 });
+    assert.equal((await reportResponse(app, 'page-20')).total, 2);
+    assert.equal(await (await app.post('/api/reports/update-table/incident-41')).json(), 1);
+    assert.equal(await (await app.post('/api/reports/delete-table/incident-41')).json(), 1);
+    assert.equal(await (await app.post('/api/reports/delete-table/incident-41')).json(), 0);
+    assert.equal((await reportResponse(app, 'page-20')).total, 1);
+
+    await env.DB_02.prepare("UPDATE incidents SET priority = '10' WHERE id = 'retry'").run();
+    assert.equal((await reportResponse(app, 'page-20')).total, 2);
+    assert.deepEqual(await reportResponse(app, 'counts'), [2, 1, 0, 1]);
+    await env.DB_02.prepare("UPDATE incidents SET priority = null WHERE id = 'retry'").run();
+    assert.equal((await reportResponse(app, 'page-20')).total, 1);
+});
+
+test('bucket totals preserve failures for invalid keys only on matching rows', async t => {
+    const { app, env } = await totalsFixture(t);
+    await env.DB_02.prepare("INSERT INTO incidents VALUES (x'00', null, 1)").run();
+    assert.equal((await app.get('/api/reports/counts')).status, 500);
+    assert.equal((await reportResponse(app, 'page-20')).total, 1);
+
+    await env.DB_02.prepare("UPDATE incidents SET priority = 2 WHERE id = x'00'").run();
+    assert.equal((await app.get('/api/reports/page-20')).status, 500);
+
+    await env.DB_02.prepare("DELETE FROM incidents WHERE id = x'00'").run();
+    assert.equal((await reportResponse(app, 'page-20')).total, 1);
+});
+
+for (const [label, statements] of [
+    ['missing counter', ['DELETE FROM _laravel_d1_totals']],
+    ['dropped trigger', ['DROP TRIGGER _laravel_d1_delete']],
+    ['replacement trigger', ['DROP TRIGGER _laravel_d1_insert',
+        'CREATE TRIGGER _laravel_d1_insert AFTER INSERT ON incidents BEGIN SELECT 1; END']],
+    ['trigger on counters', ['CREATE TRIGGER corrupt AFTER UPDATE ON _laravel_d1_totals BEGIN SELECT 1; END']],
+]) {
+    test('bucket totals reject ' + label + ' on a warm non-reference shard', async t => {
+        const { app, env } = await totalsFixture(t);
+        await env.DB_02.batch(statements.map(sql => env.DB_02.prepare(sql)));
+
+        assert.equal((await app.get('/api/reports/page-20')).status, 500);
+        assert.equal((await app.get('/api/reports/window-counts')).status, 500);
+        assert.equal((await app.insert('incident-41')).status, 500);
+        assert.deepEqual(await ids(env.DB_02), [['retry']]);
+    });
+}
+
+test('bucket totals roll back together with a failed D1 batch', async t => {
+    const { app, env } = await totalsFixture(t);
+    const db = env.DB_02;
+    await assert.rejects(db.batch([
+        db.prepare("UPDATE incidents SET priority = 7 WHERE id = 'retry'"),
+        db.prepare("INSERT INTO incidents VALUES ('retry', null, 2)"),
+    ]), /UNIQUE constraint/);
+
+    assert.deepEqual(await db.prepare('SELECT total, matched FROM _laravel_d1_totals').raw(), [[1, 0]]);
+    assert.equal((await reportResponse(app, 'page-20')).total, 1);
+});
+
+function sizedBuckets(size) {
+    if (size === 2) {
+        return measuredConfig(bucketConfig());
+    }
+    return bucketConfig(largeLayout(size));
+}
+
+async function singleFixture(t) {
+    const single = measuredConfig(partitionsOnly());
+    single.vars.TEST_SINGLE_DATABASE = '1';
+    return comparisonFixture(t, single);
+}
+
+for (const size of [2, 10, 100]) {
+    test('bucket totals match single D1 with 30k rows on ' + size + ' shards', { timeout: 120000 }, async t => {
+        const config = sizedBuckets(size);
+        const app = await comparisonFixture(t, config);
+        await compareTotals(t, await singleFixture(t), app, withTotals(config, true), withTotals(config));
+    });
+}
+
+test('bucket totals reject an unapplied threshold change and survive a lost insert acknowledgement', async t => {
+    const { app } = await totalsFixture(t);
+    const wrong = withTotals(bucketConfig());
+    wrong.vars.D1_TABLE_SHARDS.totals.minimum = 10;
+    await app.update(wrong);
+    assert.equal((await app.get('/api/reports/page-20')).status, 500);
+
+    await app.update(measuredConfig(withTotals(bucketConfig())));
+    const lost = await app.post('/api/incidents/incident-41', { headers: { 'x-test-interrupt': 'physical' } });
+    assert.equal(lost.status, 500);
+    assert.equal((await lost.json()).interrupted, true);
+    assert.equal((await app.insert('incident-41')).status, 500);
+    assert.deepEqual((await (await app.get('/api/reports/counts')).json()).data, [3, 1, 0, 0]);
 });

@@ -1,6 +1,7 @@
 mod buckets;
 mod directory;
 mod read;
+mod totals;
 mod write;
 
 use std::{collections::BTreeSet, rc::Rc};
@@ -41,6 +42,8 @@ enum Routing {
 struct Topology {
     #[serde(default)]
     routing: Routing,
+    #[cfg_attr(not(feature = "d1-bucket-move-fixture"), serde(skip))]
+    totals: Option<totals::Totals>,
     connection: String,
     table: String,
     key: String,
@@ -69,6 +72,10 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
     if [&topology.connection, &topology.table, &topology.key]
         .into_iter()
         .any(|name| !identifier(name))
+        || topology
+            .totals
+            .as_ref()
+            .is_some_and(|totals| !totals.valid(&topology))
         || topology.connection == "d1"
         || topology.bindings.len() < 2
         || topology.bindings.iter().collect::<BTreeSet<_>>().len() != topology.bindings.len()
@@ -236,6 +243,14 @@ async fn prepare_shards(
             }
             .migrate(|_| {})
             .await?;
+            if let Some(totals) = &topology.totals
+                && totals.install
+            {
+                totals
+                    .provision(database.database(), topology)
+                    .await
+                    .map_err(binding_error)?;
+            }
             validated_schema(database.database(), topology)
                 .await
                 .map_err(binding_error)?;
@@ -261,27 +276,39 @@ async fn prepare_shards(
 }
 
 // Routing hashes the exact text bytes. SQLite must enforce the same equality.
-const SCHEMA_SQL: &str = "SELECT tbl.sql AS definition FROM (
-                 SELECT max(sql) AS sql FROM sqlite_schema
+fn schema_sql(topology: &Topology, totals: Option<&totals::Totals>) -> String {
+    let definition = match totals {
+        Some(config) => config.schema(topology),
+        None => "SELECT max(sql) AS sql FROM sqlite_schema
                  WHERE tbl_name = ?1 COLLATE NOCASE AND type IN ('table', 'trigger')
-                 HAVING count(*) = 1 AND max(type) = 'table'
-             ) AS tbl
+                 HAVING count(*) = 1 AND max(type) = 'table'"
+            .into(),
+    };
+    format!(
+        "SELECT tbl.sql AS definition FROM ({definition}) AS tbl
              JOIN pragma_table_info(?1) AS column_info
              JOIN pragma_index_list(?1) AS idx ON idx.origin = 'pk'
              JOIN pragma_index_xinfo(idx.name) AS part ON part.cid = column_info.cid
              WHERE column_info.pk = 1 AND column_info.name = ?2
                AND upper(column_info.type) IN ('TEXT', 'VARCHAR') AND part.coll = 'BINARY'
-               AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk > 1)";
+               AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk > 1)"
+    )
+}
 
 async fn validated_schema(database: &D1Database, topology: &Topology) -> worker::Result<String> {
     let schema = database
-        .prepare(SCHEMA_SQL)
+        .prepare(schema_sql(topology, topology.totals.as_ref()))
         .bind(&[topology.table.as_str().into(), topology.key.as_str().into()])?
         .first::<String>(Some("definition"))
         .await?;
-    schema.ok_or_else(|| Error::RustError(
-        "Sharded D1 requires a trigger-free table with a single text primary key using BINARY collation".into(),
-    ))
+    schema.ok_or_else(|| {
+        let message = if topology.totals.is_some() {
+            "Invalid D1 totals, triggers or BINARY text primary key"
+        } else {
+            "Sharded D1 requires a trigger-free table with a single text primary key using BINARY collation"
+        };
+        Error::RustError(message.into())
+    })
 }
 
 struct Shard {
@@ -346,7 +373,7 @@ impl LogicalTable {
         let result = if returns_rows {
             shard.query.query(statement).await?
         } else {
-            shard.query.execute(statement).await?
+            self.execute_change(shard, statement).await?
         };
         if buckets && inserting && result.rows_affected != 1 {
             return Err(binding_error("D1 bucket insert was fenced"));
@@ -355,6 +382,24 @@ impl LogicalTable {
             self.check_generation(shard).await?;
         }
         Ok(result)
+    }
+
+    async fn execute_change(
+        &self,
+        shard: &Shard,
+        mut statement: SqliteStatement,
+    ) -> Result<SqliteResponse, DatabaseError> {
+        if self.topology.totals.is_none() {
+            return shard.query.execute(statement).await;
+        }
+        // D1 changes includes trigger writes. RETURNING counts only the
+        // physical rows matched by the original single-key statement.
+        statement.sql.push_str(" returning 1");
+        let result = shard.query.query(statement).await?;
+        Ok(SqliteResponse {
+            rows_affected: result.rows_affected,
+            ..Default::default()
+        })
     }
 
     // A warm isolate can predate an expansion. A restored directory can

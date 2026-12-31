@@ -111,7 +111,7 @@ impl Scan {
     ) -> Result<SqliteResponse, DatabaseError> {
         let shard = &context.table.shards[index];
         let bindings = &self.statement.bindings;
-        if let Some((seek, values)) = self.seek(sql, position, &context.table.topology.key) {
+        if let Some((seek, values)) = self.seek(sql, position, context) {
             let query = format!("{seek} limit {limit} offset {skip}");
             return context.query(shard, query, &values).await;
         }
@@ -129,7 +129,13 @@ impl Scan {
     // Resume after the last block actually discarded on this shard. For a
     // two-column order, a direct range on the leading value excludes NULLs.
     // Keep absolute offsets for other predicates, types and wider orders.
-    fn seek(&self, sql: &str, position: &Position, key: &str) -> Option<(String, Vec<SqliteCell>)> {
+    fn seek(
+        &self,
+        sql: &str,
+        position: &Position,
+        context: &ReadContext<'_>,
+    ) -> Option<(String, Vec<SqliteCell>)> {
+        let key = &context.table.topology.key;
         let [sort, tie] = self.order.as_slice() else {
             return None;
         };
@@ -163,7 +169,7 @@ impl Scan {
         );
         // Five values plus the six guard parameters fit the binding budget.
         // Leave room for the guard, LIMIT and OFFSET.
-        if seek.len() > 97_900 {
+        if seek.len() + 100 > context.query_budget() {
             return None;
         }
         let bindings = vec![

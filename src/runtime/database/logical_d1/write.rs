@@ -120,7 +120,7 @@ impl LogicalTable {
             let condition = self.write_guard(key);
             statement.sql.push_str(" AND ");
             statement.sql.push_str(&condition);
-            let response = target.query.execute(statement).await?;
+            let response = self.execute_change(target, statement).await?;
             if response.rows_affected == 0 {
                 super::buckets::check(target.query.database(), &condition).await?;
             }

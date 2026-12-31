@@ -24,7 +24,7 @@ async function seed(db, records) {
 }
 
 async function seedShards(env, hash) {
-    const groups = Object.groupBy(rows, row => hash(row.id) % 100);
+    const groups = Object.groupBy(rows, row => hash(row.id) % env.D1_TABLE_SHARDS.bindings.length);
     for (const [index, binding] of env.D1_TABLE_SHARDS.bindings.entries()) {
         await seed(env[binding], groups[index]);
     }
@@ -321,4 +321,54 @@ export async function compareTransition(t, single, buckets) {
     await compare('active deep', deep);
     const all = await compare('active ordered', app => app.get('/api/reports/ordered'));
     assert.equal(all.length, 30000);
+}
+
+async function seedBuckets(t, single, buckets) {
+    await measure(t, 'setup single', single.get('/api/incidents'));
+    await measure(t, 'setup buckets', buckets.get('/api/incidents'));
+    await seed((await single.env()).DB, rows);
+    await seedShards(await buckets.env(), bucket);
+}
+
+export async function compareTotals(t, single, buckets, install, active) {
+    await seedBuckets(t, single, buckets);
+    const page = app => app.get('/api/reports/page-20');
+    const counts = app => app.get('/api/reports/window-counts');
+    const mixed = app => app.get('/api/reports/counts');
+    const create = app => app.insert('warm');
+    const update = app => app.post('/api/reports/update-table/warm');
+    const remove = app => app.post('/api/reports/delete-table/warm');
+    const deep = app => app.get('/api/reports/page-20?page=1301');
+    const cases = { page, deep, counts, mixed, create, update, remove };
+    const baseline = {};
+    for (const [label, request] of Object.entries(cases)) {
+        const ordinary = await measure(t, label + ' single', request(single));
+        baseline[label] = await measure(t, label + ' before', request(buckets));
+        assert.deepEqual(baseline[label].data, ordinary.data);
+    }
+
+    await buckets.update(install);
+    await measure(t, 'install totals', buckets.get('/api/no-such-route'), 404);
+    await buckets.update(active);
+    await measure(t, 'restart totals', buckets.get('/api/no-such-route'), 404);
+    const results = {};
+    for (const [label, request] of Object.entries(cases)) {
+        results[label] = await measure(t, label + ' after', request(buckets));
+        assert.deepEqual(results[label].data, baseline[label].data);
+        assert.equal(calls(results[label]), calls(baseline[label]));
+    }
+    assert.equal(results.page.data.total, 30000);
+    assert.ok(results.page.rows.read < baseline.page.rows.read - 20000);
+    assert.ok(results.counts.rows.read < baseline.counts.rows.read - 60000);
+    for (const label of ['create', 'update', 'remove']) {
+        assert.equal(results[label].rows.written, baseline[label].rows.written + 1);
+    }
+
+    const env = await buckets.env();
+    for (const name of env.D1_TABLE_SHARDS.bindings) {
+        await env[name].prepare('DELETE FROM incidents').run();
+    }
+    const empty = await measure(t, 'empty counts', counts(buckets));
+    assert.deepEqual(empty.data, [0, 0, 0]);
+    assert.equal(empty.rows.read, results.counts.rows.read);
 }

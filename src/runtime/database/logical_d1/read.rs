@@ -222,7 +222,7 @@ fn order_by(input: &str, prefix: &str) -> Option<Vec<Order>> {
 
 // Recognize the builder's model or table projection and bound predicates.
 // D1 evaluates the expression, including SQLite's precedence and NULL handling.
-pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Option<Scan> {
+pub(super) fn model_scan(topology: &Topology, mut statement: SqliteStatement) -> Option<Scan> {
     let mut source = format!(" from `{}`", topology.table);
     // Laravel wraps a limited count in a derived table. Unwrap only
     // this exact builder shape and apply its window once, after merging.
@@ -280,10 +280,16 @@ pub(super) fn model_scan(topology: &Topology, statement: SqliteStatement) -> Opt
         return None;
     }
     let (sql, operation) = if scalar || limited_count.is_some() {
-        (
-            count_sql(&prefix, &topology.key, &source, &order),
-            Read::Count(window),
-        )
+        let sql = if order.is_empty()
+            && let Some(totals) = &topology.totals
+            && let Some(sql) = totals.count(&prefix, tail, &statement.bindings)
+        {
+            statement.bindings.clear();
+            sql
+        } else {
+            count_sql(&prefix, &topology.key, &source, &order)
+        };
+        (sql, Read::Count(window))
     } else if let Some(window) = window {
         append_key_order(&mut order, &topology.key);
         page_sql(&prefix, fields, &source, &order, window)
