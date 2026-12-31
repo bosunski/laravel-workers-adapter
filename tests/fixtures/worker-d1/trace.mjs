@@ -6,13 +6,6 @@ import FixtureWorker from './build/worker/shim.mjs';
 // owns counters, including when another request runs on the same isolate.
 const databases = new WeakMap();
 const measurements = new AsyncLocalStorage();
-const acknowledgements = new Map([
-    ['placement', 'INSERT INTO _laravel_d1_record_placements'],
-    ['witness', 'INSERT INTO _laravel_d1_witnesses'],
-    ['single', 'insert into `incidents`'],
-    ['physical', 'insert or abort into `incidents`'],
-]);
-
 // Local comparison only. Miniflare discards metadata when returning first()
 // and raw(). Inspect the underlying response once per statement, including
 // batch entries, without issuing a second query or changing the payload.
@@ -72,15 +65,8 @@ function statementProxy(statement, sql, binding, params = []) {
             if (['first', 'all', 'raw', 'run'].includes(property)) {
                 return async (...args) => {
                     const stats = record(property);
-                    if (stats.unavailable === binding) {
-                        stats.failed = binding;
-                        throw new Error('Simulated unavailable D1 shard');
-                    }
                     if (stats.writes && /^\s*(insert|update|delete|replace)\b/i.test(sql)) {
                         stats.writes.push({ binding, sql, params });
-                    }
-                    if (stats.pauseLookup && property === 'raw' && sql.includes(' from `incidents`')) {
-                        await stats.pauseLookup(binding);
                     }
                     const result = await target[property](...args);
                     if (stats.interrupt && sql.startsWith(stats.interrupt)) {
@@ -144,27 +130,8 @@ export default {
             observeRows(env.DB);
             stats.rows = { read: 0, written: 0, covered: 0 };
         }
-        const unavailable = request.headers.get('x-test-unavailable');
-        if (unavailable) {
-            stats.unavailable = unavailable;
-        }
-        const interruption = request.headers.get('x-test-interrupt');
-        if (interruption) {
-            stats.interrupt = acknowledgements.get(interruption);
-        }
-        if (env.TEST_PAUSE_LOOKUP && request.headers.has('x-test-pause-lookup')) {
-            stats.pauseLookup = async binding => {
-                await env.DB.prepare('INSERT INTO paused VALUES (?)').bind(binding).run();
-                const deadline = Date.now() + 10000;
-                const fence = env[binding].prepare('SELECT generation FROM _laravel_d1_buckets');
-                while (await fence.first('generation') !== 3) {
-                    if (Date.now() > deadline) {
-                        throw new Error('Lookup did not resume');
-                    }
-                    await scheduler.wait(10);
-                }
-                stats.resumed = true;
-            };
+        if (request.headers.get('x-test-interrupt') === 'physical') {
+            stats.interrupt = 'insert or abort into `incidents`';
         }
         if (env.TEST_TRACE_WRITES) {
             stats.writes = [];

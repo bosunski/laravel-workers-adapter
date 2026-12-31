@@ -1,11 +1,11 @@
-// The local operator publishes a new immutable revision only after normal
+// The operator publishes a new immutable revision only after normal
 // Laravel boot and an audit of every binding. No request can publish one.
-use fixture_database::db::migrations::MigrationsInternals;
+use migration_catalog::db::migrations::MigrationsInternals;
 use serde::Deserialize;
 
 use super::{
-    D1Sqlite, DatabaseError, Directory, Layout, Migrations, Routing, Topology, binding_error,
-    buckets, identifier, validated_schema,
+    D1Sqlite, DatabaseError, Directory, Layout, Migrations, Topology, binding_error, buckets,
+    identifier, validated_schema,
 };
 
 #[derive(Clone, Deserialize, PartialEq)]
@@ -19,11 +19,10 @@ pub(super) struct Prepared {
 
 impl Prepared {
     pub(super) fn valid(&self, topology: &Topology) -> bool {
-        topology.routing == Routing::BucketsV1
-            && topology
-                .totals
-                .as_ref()
-                .is_none_or(|totals| !totals.install)
+        topology
+            .totals
+            .as_ref()
+            .is_none_or(|totals| !totals.install)
             && identifier(&self.revision)
             && self.revision.len() == 32
             && !self.definition.contains('\0')
@@ -68,24 +67,22 @@ impl Prepared {
         }
 
         directory.check_unowned().await.map_err(binding_error)?;
-        let (_, layout) = directory
+        let layout = directory
             .load(topology)
             .await
             .map_err(binding_error)?
             .ok_or_else(|| binding_error("Missing prepared D1 layout"))?;
         let count = topology.bindings.len();
-        buckets::check_layout(&layout, count)?;
         let recorded = Layout::recorded(first.database())
             .await
             .map_err(binding_error)?
             .ok_or_else(|| binding_error("Missing prepared D1 history"))?;
-        if recorded.shards != layout.shards || recorded.published_sizes != layout.published_sizes {
+        if recorded != layout {
             return Err(binding_error("Prepared D1 history changed"));
         }
         buckets::validate_published(
             first.database(),
             &layout.shards[0],
-            0,
             &self.owner,
             layout.initial_shards,
             count,

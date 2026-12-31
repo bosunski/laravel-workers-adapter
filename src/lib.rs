@@ -1,3 +1,5 @@
+#[cfg(any(test, all(target_arch = "wasm32", feature = "d1-database")))]
+mod bucket_map;
 #[cfg(target_arch = "wasm32")]
 mod runtime;
 

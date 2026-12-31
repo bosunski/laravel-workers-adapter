@@ -1,13 +1,13 @@
 mod buckets;
 mod directory;
-#[cfg(feature = "d1-bucket-move-fixture")]
 mod prepared;
 mod read;
 mod totals;
 mod write;
 
-use std::{collections::BTreeSet, rc::Rc};
+use std::{collections::BTreeSet, rc::Rc, sync::Arc};
 
+use crate::bucket_map;
 use directory::{Directory, Layout};
 use futures_util::{future::BoxFuture, lock::Mutex};
 use laravel::{
@@ -19,7 +19,7 @@ use laravel::{
     },
     foundation::ApplicationBuilder,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 use worker::{
     D1Database, Env, Error,
@@ -31,22 +31,17 @@ use super::{
     sharded_d1::{ShardMarker, ShardedD1, initialization_guard},
 };
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 enum Routing {
-    #[default]
-    Directory,
+    #[serde(rename = "buckets-v1")]
     BucketsV1,
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Topology {
-    #[serde(default)]
     routing: Routing,
-    #[cfg_attr(not(feature = "d1-bucket-move-fixture"), serde(skip))]
     totals: Option<totals::Totals>,
-    #[cfg(feature = "d1-bucket-move-fixture")]
     prepared: Option<prepared::Prepared>,
     connection: String,
     table: String,
@@ -61,6 +56,7 @@ struct Initialized {
     topology: Topology,
     bindings: Vec<JsValue>,
     layout: Layout,
+    owners: Arc<Vec<u16>>,
 }
 
 thread_local! {
@@ -81,7 +77,7 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
             .as_ref()
             .is_some_and(|totals| !totals.valid(&topology))
         || topology.connection == "d1"
-        || topology.bindings.len() < 2
+        || !(2..=bucket_map::BUCKETS).contains(&topology.bindings.len())
         || topology.bindings.iter().collect::<BTreeSet<_>>().len() != topology.bindings.len()
         || topology
             .bindings
@@ -93,7 +89,6 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
         ));
     }
 
-    #[cfg(feature = "d1-bucket-move-fixture")]
     if topology
         .prepared
         .as_ref()
@@ -118,12 +113,7 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
             ];
             bindings.extend(databases.iter().map(|db| db.database().as_ref().clone()));
 
-            // The prefix cannot be a configured connection identifier. This also
-            // separates owner tokens from historical table scopes.
-            let namespace = match topology.routing {
-                Routing::Directory => topology.connection.clone(),
-                Routing::BucketsV1 => format!("buckets-v1:{}", topology.connection),
-            };
+            let namespace = format!("buckets-v1:{}", topology.connection);
             let directory = Directory::new(directory, namespace);
             let cache = INITIALIZED.with(Rc::clone);
             let mut cached = initialization_guard(&cache).await.map_err(binding_error)?;
@@ -140,6 +130,10 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
                     cached.insert(Initialized {
                         topology: topology.clone(),
                         bindings,
+                        owners: Arc::new(bucket_map::owners(
+                            layout.initial_shards,
+                            layout.shards.len(),
+                        )),
                         layout,
                     })
                 }
@@ -154,7 +148,7 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
                 })
                 .collect();
             let initial_shards = layout.initial_shards;
-            let published_sizes = layout.published_sizes.clone();
+            let owners = Arc::clone(&active.owners);
             drop(cached);
             app.resolve::<DatabaseManager>().await?.add_sqlite_binding(
                 &topology.connection,
@@ -164,7 +158,7 @@ pub(crate) fn configure(app: ApplicationBuilder, env: &Env) -> worker::Result<Ap
                     shards,
                     directory,
                     initial_shards,
-                    published_sizes,
+                    owners,
                 },
             );
             Ok::<_, laravel::Error>(())
@@ -186,7 +180,6 @@ async fn prepare_shards(
         );
     }
 
-    #[cfg(feature = "d1-bucket-move-fixture")]
     if let Some(prepared) = &topology.prepared {
         return Ok(prepared
             .open(directory, topology, &databases[0], &catalog)
@@ -194,105 +187,77 @@ async fn prepare_shards(
     }
 
     let owner = directory
-        .bootstrap(databases, topology)
+        .bootstrap(databases)
         .await
         .map_err(binding_error)?;
     let manager = DatabaseManager::new(&app.config().database, &app.config().app.base_path);
 
-    loop {
-        let (previous, mut layout) = match directory.load(topology).await.map_err(binding_error)? {
-            Some((stored, layout)) => (Some(stored), layout),
-            None => (
-                None,
-                Layout {
-                    initial_shards: databases.len(),
-                    published_sizes: BTreeSet::new(),
-                    shards: Vec::new(),
-                },
-            ),
-        };
-        let published_count = layout.shards.len();
-        if topology.routing == Routing::BucketsV1 {
-            buckets::check_layout(&layout, databases.len())?;
-        }
-        for (index, (database, name)) in databases.iter().zip(&topology.bindings).enumerate() {
-            let published = layout.shards.get(index);
-            if topology.routing == Routing::BucketsV1
-                && let Some(marker) = published
-            {
-                buckets::validate_published(
-                    database.database(),
-                    marker,
-                    index,
-                    &owner,
-                    layout.initial_shards,
-                    published_count,
-                )
-                .await?;
-                continue;
-            }
-
-            let published = published.map(|marker| marker.identity.as_str());
-            let marker = ShardedD1::initialize_shard(database.database(), name, &owner, published)
+    let published = directory.load(topology).await.map_err(binding_error)?;
+    let fresh = published.is_none();
+    let mut layout = published.unwrap_or_else(|| Layout::new(topology));
+    for (index, (database, name)) in databases.iter().zip(&topology.bindings).enumerate() {
+        if fresh {
+            let marker = ShardedD1::initialize_shard(database.database(), name, &owner, None)
                 .await
                 .map_err(binding_error)?;
             if marker.partition_key.is_some() {
                 return Err(binding_error("D1 shard already belongs to a partition").into());
             }
-            if topology.routing == Routing::BucketsV1 {
-                buckets::initialize(database.database(), layout.initial_shards).await?;
-            }
-            if index >= published_count {
-                layout.shards.push(marker);
-            }
-        }
-
-        layout
-            .check_history(databases[0].database())
-            .await
-            .map_err(binding_error)?;
-        for (database, identity) in databases.iter().zip(&layout.shards) {
-            manager.add_sqlite_binding(
-                &topology.connection,
-                ConnectionConfig::new(format!("d1://{}", identity.binding)),
-                database.clone(),
-            );
-            Migrator {
-                connection: manager.connection(&topology.connection)?,
-                migrations: &catalog,
-            }
-            .migrate(|_| {})
+            buckets::initialize(database.database(), layout.initial_shards).await?;
+            layout.shards.push(marker);
+        } else {
+            buckets::validate_published(
+                database.database(),
+                &layout.shards[index],
+                &owner,
+                layout.initial_shards,
+                databases.len(),
+            )
             .await?;
-            if let Some(totals) = &topology.totals
-                && totals.install
-            {
-                totals
-                    .provision(database.database(), topology)
-                    .await
-                    .map_err(binding_error)?;
-            }
-            validated_schema(database.database(), topology)
-                .await
-                .map_err(binding_error)?;
-            if topology.routing == Routing::BucketsV1 && published_count == 0 {
-                buckets::require_empty(database.database(), &topology.table).await?;
-            }
-        }
-
-        // A database can receive rows only after its schema is ready and its identity is published.
-        if layout.shards.len() == published_count
-            || directory
-                .publish(topology, previous.as_deref(), &layout)
-                .await
-                .map_err(binding_error)?
-        {
-            layout
-                .record(databases[0].database())
-                .await
-                .map_err(binding_error)?;
-            return Ok(layout);
         }
     }
+
+    let first = databases[0].database();
+    layout
+        .check_history(first, fresh)
+        .await
+        .map_err(binding_error)?;
+    for (database, identity) in databases.iter().zip(&layout.shards) {
+        manager.add_sqlite_binding(
+            &topology.connection,
+            ConnectionConfig::new(format!("d1://{}", identity.binding)),
+            database.clone(),
+        );
+        Migrator {
+            connection: manager.connection(&topology.connection)?,
+            migrations: &catalog,
+        }
+        .migrate(|_| {})
+        .await?;
+        if let Some(totals) = &topology.totals
+            && totals.install
+        {
+            totals
+                .provision(database.database(), topology)
+                .await
+                .map_err(binding_error)?;
+        }
+        validated_schema(database.database(), topology)
+            .await
+            .map_err(binding_error)?;
+        if fresh {
+            buckets::require_empty(database.database(), &topology.table).await?;
+        }
+    }
+
+    if fresh {
+        layout.record(first).await.map_err(binding_error)?;
+        directory
+            .publish(topology, &layout)
+            .await
+            .map_err(binding_error)?;
+    }
+    Ok(layout)
 }
 
 // Routing hashes the exact text bytes. SQLite must enforce the same equality.
@@ -304,14 +269,11 @@ fn schema_sql(topology: &Topology, totals: Option<&totals::Totals>) -> String {
                  HAVING count(*) = 1 AND max(type) = 'table'"
             .into(),
     };
-    #[cfg(feature = "d1-bucket-move-fixture")]
     let extra = topology
         .prepared
         .as_ref()
         .map(|manifest| manifest.schema_guard(topology.bindings.len()))
         .unwrap_or_default();
-    #[cfg(not(feature = "d1-bucket-move-fixture"))]
-    let extra = "";
     format!(
         "SELECT tbl.sql AS definition FROM ({definition}) AS tbl
              JOIN pragma_table_info(?1) AS column_info
@@ -349,7 +311,7 @@ struct LogicalTable {
     shards: Vec<Shard>,
     directory: Directory,
     initial_shards: usize,
-    published_sizes: BTreeSet<usize>,
+    owners: Arc<Vec<u16>>,
 }
 
 impl LogicalTable {
@@ -372,27 +334,17 @@ impl LogicalTable {
                 "Sharded D1 supports single-row inserts with an explicit text key, primary-key lookups, updates and deletes, filtered or ordered reads and counts",
             ));
         };
-        let buckets = self.topology.routing == Routing::BucketsV1;
+        let key = match operation {
+            Operation::Find(key) | Operation::Insert(key) => key,
+        };
+        let shard = self.bucket_target(key).await?;
         let inserting = matches!(operation, Operation::Insert(_));
-        let shard = match operation {
-            Operation::Find(key) | Operation::Insert(key) if buckets => {
-                self.bucket_target(key).await?
-            }
-            Operation::Find(key) => self.find_target(key).await?,
-            Operation::Insert(key) => self.insert_target(key).await?,
-        };
-        let fence = match operation {
-            Operation::Insert(key) if buckets => Some(self.write_guard(key)),
-            _ => None,
-        };
         if inserting {
             // Override schema-level REPLACE policies, including on concurrent retries.
             statement.sql = statement
                 .sql
                 .replacen("insert into ", "insert or abort into ", 1);
-            if let Some(condition) = fence {
-                Self::fence_insert(&mut statement, &condition)?;
-            }
+            Self::fence_insert(&mut statement, &self.generation_guard())?;
         } else {
             // The column can default to NOCASE even with a BINARY key index.
             statement.sql = statement.sql.replacen(" = ?", " COLLATE BINARY = ?", 1);
@@ -403,10 +355,10 @@ impl LogicalTable {
         } else {
             self.execute_change(shard, statement).await?
         };
-        if buckets && inserting && result.rows_affected != 1 {
+        if inserting && result.rows_affected != 1 {
             return Err(binding_error("D1 bucket insert was fenced"));
         }
-        if buckets && !inserting {
+        if !inserting {
             self.check_generation(shard).await?;
         }
         Ok(result)
@@ -445,23 +397,15 @@ impl LogicalTable {
             .load(&self.topology)
             .await
             .map_err(binding_error)?;
-        let Some((_, live)) = published else {
+        let Some(live) = published else {
             return Err(binding_error("No published D1 layout for this model"));
         };
         let identities = self.shards.iter().map(|shard| &shard.identity);
-        if self.topology.routing == Routing::BucketsV1 {
-            if live.published_sizes != self.published_sizes
-                || recorded
-                    .as_ref()
-                    .is_none_or(|layout| layout.published_sizes != self.published_sizes)
-            {
-                return Err(binding_error("D1 bucket history changed"));
-            }
-            self.check_generation(&self.shards[0]).await?;
+        if live.initial_shards != self.initial_shards || recorded.as_ref() != Some(&live) {
+            return Err(binding_error("D1 bucket history changed"));
         }
-        if !live.shards.iter().eq(identities)
-            || recorded.is_none_or(|history| history.shards != live.shards)
-        {
+        self.check_generation(&self.shards[0]).await?;
+        if !live.shards.iter().eq(identities) {
             return Err(binding_error(
                 "This query requires the complete published D1 layout",
             ));
@@ -470,15 +414,11 @@ impl LogicalTable {
     }
 
     async fn verified_owner(&self, shard: &Shard) -> Result<String, DatabaseError> {
-        self.owner_with_guard(shard, &self.generation_predicate())
-            .await
-    }
-
-    async fn owner_with_guard(&self, shard: &Shard, guard: &str) -> Result<String, DatabaseError> {
+        let guard = self.generation_guard();
         shard.query.database()
             .prepare(format!(
                 "SELECT owner FROM _laravel_d1_identity JOIN _laravel_d1_owner USING (singleton)
-                 WHERE singleton = 1 AND binding = ?1 AND identity = ?2 AND partition_key IS NULL{guard}"
+                 WHERE singleton = 1 AND binding = ?1 AND identity = ?2 AND partition_key IS NULL AND {guard}"
             ))
             .bind(&[
                 shard.identity.binding.as_str().into(),
@@ -539,133 +479,6 @@ impl LogicalTable {
         self.verify_layout().await?;
         result.rows_affected = result.rows.len() as u64;
         Ok(result)
-    }
-
-    fn binding(&self, name: &str) -> Result<&Shard, DatabaseError> {
-        self.shards
-            .iter()
-            .find(|shard| shard.identity.binding == name)
-            .ok_or_else(|| {
-                binding_error("The D1 binding for this record is not available in this deployment")
-            })
-    }
-
-    async fn find_target(&self, key: &str) -> Result<&Shard, DatabaseError> {
-        let first = &self.shards[0];
-        let state = self
-            .directory
-            .verification(first.query.database())
-            .await
-            .map_err(binding_error)?;
-        let mut placement = self.directory.lookup(key).await.map_err(binding_error)?;
-        if let Some(state) = &state {
-            if self.verified_owner(first).await? != state.owner {
-                return Err(binding_error("D1 verification owner changed"));
-            }
-            self.directory
-                .verify_owner(&state.owner)
-                .await
-                .map_err(binding_error)?;
-            // A verified row may predate hashing entirely. Recover its point
-            // lookup from the independent copy without changing either store.
-            let witness = state
-                .witness(first.query.database(), key)
-                .await
-                .map_err(binding_error)?;
-            if placement.is_some() && placement != witness {
-                return Err(binding_error(
-                    "D1 placement conflicts with its verification witness",
-                ));
-            }
-            placement = witness;
-        }
-        let shard = match placement {
-            Some(binding) => self.binding(&binding)?,
-            None => self.locate_unmapped(key, stable_hash(key)).await?,
-        };
-        let owner = self.verified_owner(shard).await?;
-        if state.is_some_and(|state| state.owner != owner) {
-            return Err(binding_error("D1 verification owner changed"));
-        }
-        Ok(shard)
-    }
-
-    // A missing placement can mean a legacy row, a new ID, or a stale directory.
-    // Probe each distinct destination possible under append-only expansion.
-    async fn locate_unmapped(&self, key: &str, hash: usize) -> Result<&Shard, DatabaseError> {
-        let count = self.shards.len();
-        let recorded = self.shards[0]
-            .query
-            .database()
-            .prepare("SELECT shard_count FROM _laravel_d1_layout WHERE singleton = 1")
-            .first::<usize>(Some("shard_count"))
-            .await
-            .map_err(binding_error)?;
-        if recorded != Some(count) {
-            return Err(binding_error(
-                "Cannot route an unmapped ID without the full D1 shard layout",
-            ));
-        }
-
-        let candidates = self
-            .published_sizes
-            .iter()
-            .map(|size| hash % size)
-            .collect::<BTreeSet<_>>();
-        let current = &self.shards[hash % count];
-        if candidates.len() == 1 {
-            self.verified_owner(current).await?;
-            return Ok(current);
-        }
-
-        let mut found = None;
-        for index in candidates {
-            let shard = &self.shards[index];
-            if !self.contains(shard, key).await? {
-                continue;
-            }
-            if found.is_some() {
-                return Err(binding_error("The same ID exists on multiple D1 shards"));
-            }
-            found = Some(shard);
-        }
-        Ok(found.unwrap_or(current))
-    }
-
-    async fn contains(&self, shard: &Shard, key: &str) -> Result<bool, DatabaseError> {
-        let (_, present) = self.probe_key(shard, key).await?;
-        Ok(present)
-    }
-
-    async fn probe_key(&self, shard: &Shard, key: &str) -> Result<(String, bool), DatabaseError> {
-        #[derive(Deserialize)]
-        struct Probe {
-            owner: String,
-            present: u32,
-        }
-
-        // No marker row means a binding conflict, not a missing record.
-        let sql = format!(
-            "SELECT owner, EXISTS(SELECT 1 FROM `{}` WHERE `{}` COLLATE BINARY = ?1) AS present
-             FROM _laravel_d1_identity JOIN _laravel_d1_owner USING (singleton)
-             WHERE singleton = 1 AND binding = ?2 AND identity = ?3 AND partition_key IS NULL",
-            self.topology.table, self.topology.key
-        );
-        let probe = shard
-            .query
-            .database()
-            .prepare(sql)
-            .bind(&[
-                key.into(),
-                shard.identity.binding.as_str().into(),
-                shard.identity.identity.as_str().into(),
-            ])
-            .map_err(binding_error)?
-            .first::<Probe>(None)
-            .await
-            .map_err(binding_error)?
-            .ok_or_else(|| binding_error("D1 shard identity mismatch during placement recovery"))?;
-        Ok((probe.owner, probe.present == 1))
     }
 
     fn operation<'a>(&self, statement: &'a SqliteStatement) -> Option<Operation<'a>> {

@@ -120,9 +120,9 @@ impl<'a> ReadContext<'a> {
 
         // Match the exact definition before the LEFT JOIN. A missing guard
         // returns no row; an empty payload still returns one NULL sentinel.
-        let generation = self.table.generation_predicate();
+        let generation = self.table.generation_guard();
         let sql = format!(
-            "SELECT payload.* FROM ({VERIFIED_SHARD} AND owner COLLATE BINARY = ?5{generation})
+            "SELECT payload.* FROM ({VERIFIED_SHARD} AND owner COLLATE BINARY = ?5 AND {generation})
              CROSS JOIN (SELECT 1 FROM ({schema}) WHERE definition = ?6) AS guard
              LEFT JOIN (SELECT data.*, 1 AS present FROM ({sql}) AS data) AS payload ON 1"
         );

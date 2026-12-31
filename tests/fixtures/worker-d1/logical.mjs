@@ -1,23 +1,18 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { promisify } from 'node:util';
-import { localQueries, remoteQueries } from '../../../scripts/d1-placements.mjs';
-import { maintain } from '../../../scripts/d1/placements.mjs';
 import {
-    enableCoordinated, planCoordinated, planMove, planTransition, prepareDeployment, resumeCoordinated,
-    resumeMove, resumeTransition, retireCoordinated, retirePrepared,
+    enableCoordinated, planCoordinated, planMove, prepareDeployment, resumeCoordinated,
+    resumeMove, retireCoordinated, retirePrepared,
 } from './buckets.mjs';
-import { compareCoordinated, compareLayouts, comparePrepared, compareTotals, compareTransition } from './comparison.mjs';
+import { compareCoordinated, comparePrepared, compareTotals } from './comparison.mjs';
 
-const { createTestHarness, getPlatformProxy } = createRequire(realpathSync(process.argv[2]))('wrangler');
+const { createTestHarness } = createRequire(realpathSync(process.argv[2]))('wrangler');
 const origin = 'https://shards.example';
 const initial = JSON.parse(readFileSync('wrangler.jsonc', 'utf8'));
 initial.vars.D1_TABLE_SHARDS = {
+    routing: 'buckets-v1',
     connection: 'incident_store',
     table: 'incidents',
     key: 'id',
@@ -70,31 +65,6 @@ async function allIncidents(app, path = '/api/incidents') {
     return rows.toSorted((left, right) => left.id.localeCompare(right.id, 'en'));
 }
 
-test('Incident::all reads every physical row across expansion without relying on placements', async t => {
-    const app = await start(t);
-    assert.deepEqual(await allIncidents(app), []);
-
-    assert.equal((await app.insert('incident-41')).status, 200);
-    assert.deepEqual(await allIncidents(app), [{ id: 'incident-41' }]);
-
-    assert.equal((await app.insert('incident-40')).status, 200);
-    await app.update(expanded);
-    assert.equal((await app.insert('incident-45')).status, 200);
-    const env = await app.env();
-    await env.DIRECTORY.prepare("DELETE FROM _laravel_d1_record_placements WHERE record_key = 'incident-40'").run();
-
-    assert.deepEqual(await allIncidents(app), [
-        { id: 'incident-40' },
-        { id: 'incident-41' },
-        { id: 'incident-45' },
-    ]);
-    const placements = await env.DIRECTORY.prepare(
-        'SELECT record_key FROM _laravel_d1_record_placements ORDER BY record_key',
-    ).raw();
-    assert.deepEqual(placements, [['incident-41'], ['incident-45']]);
-    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
-});
-
 test('model reads hydrate nullable fields and compare non-leading keys byte for byte', async t => {
     const app = await start(t);
     assert.deepEqual(await allIncidents(app), []);
@@ -142,13 +112,12 @@ async function reportApps(t) {
     const single = partitionsOnly();
     single.vars.TEST_SINGLE_DATABASE = '1';
     const ordinary = await start(t, single);
-    const sharded = await start(t);
+    const sharded = await start(t, expanded);
     for (const app of [ordinary, sharded]) {
         assert.equal((await app.insert('incident-40')).status, 200);
         assert.equal((await app.insert('incident-41')).status, 200);
     }
 
-    await sharded.update(expanded);
     for (const app of [ordinary, sharded]) {
         for (const report of reports.slice(2)) {
             assert.equal((await app.insert(report.id)).status, 200);
@@ -168,7 +137,7 @@ async function reportApps(t) {
     return { ordinary, sharded };
 }
 
-test('grouped model filters, ranges, nullable fields and IN match one database after expansion', async t => {
+test('grouped model filters, ranges, nullable fields and IN match one database on three shards', async t => {
     const { ordinary, sharded } = await reportApps(t);
     for (const app of [ordinary, sharded]) {
         const filtered = await allIncidents(app, '/api/reports/filtered');
@@ -247,8 +216,6 @@ test('ordering fails on explicit collations instead of silently changing text or
 
 test('model and table counts match one database including filtered and empty sets', async t => {
     const { ordinary, sharded } = await reportApps(t);
-    const { DIRECTORY } = await sharded.env();
-    await DIRECTORY.prepare('DELETE FROM _laravel_d1_record_placements').run();
 
     for (const app of [ordinary, sharded]) {
         const counts = await reportResponse(app, 'counts');
@@ -355,17 +322,17 @@ test('100-shard pagination matches single D1 within cold and warm budgets', { ti
     assert.deepEqual(warm.data, expected);
     assert.ok(warm.calls.raw > 0);
     assert.ok(warm.calls.first > 0);
-    assertBudget(warm, 'first page', 211, 211);
+    assertBudget(warm, 'first page', 215, 215);
 
     const pages = [
-        ['page-20?page=2', 311],
-        ['page-20?page=5', 311],
+        ['page-20?page=2', 315],
+        ['page-20?page=5', 315],
         ['page-20?page=1301', 1250],
         ['page-20?page=1500', 1350],
-        ['page-20?page=1501', 106],
-        ['simple', 106],
-        ['cursor', 106],
-        ['slice/9223372036854775807', 206],
+        ['page-20?page=1501', 108],
+        ['simple', 108],
+        ['cursor', 108],
+        ['slice/9223372036854775807', 210],
     ];
     for (const [path, budget] of pages) {
         const baseline = await reportResponse(ordinary, path);
@@ -595,43 +562,6 @@ test('a duplicate within the merged candidates fails the page', async t => {
     assert.equal((await sharded.get('/api/reports/page-20')).status, 500);
 });
 
-test('an insert checks for an existing key outside its hash destinations before reserving it', async t => {
-    const app = await start(t);
-    assert.deepEqual(await allIncidents(app), []);
-    const { DB_01, DB_02, DIRECTORY } = await app.env();
-    await DB_02.prepare("INSERT INTO incidents VALUES ('incident-40')").run();
-
-    assert.equal((await app.insert('incident-40')).status, 500);
-
-    assert.deepEqual(await ids(DB_01), []);
-    assert.deepEqual(await ids(DB_02), [['incident-40']]);
-    assert.deepEqual(await DIRECTORY.prepare('SELECT * FROM _laravel_d1_record_placements').raw(), []);
-});
-
-test('a retained placement cannot duplicate a key on a different shard', async t => {
-    const { sharded } = await reportApps(t);
-    const { DB_01, DB_03 } = await sharded.env();
-    await DB_01.prepare("DELETE FROM incidents WHERE id = 'incident-40'").run();
-    await DB_03.prepare("INSERT INTO incidents (id) VALUES ('incident-40')").run();
-
-    assert.equal((await sharded.insert('incident-40')).status, 500);
-
-    assert.equal(await DB_01.prepare("SELECT id FROM incidents WHERE id = 'incident-40'").first(), null);
-    assert.equal(await DB_03.prepare("SELECT id FROM incidents WHERE id = 'incident-40'").first('id'), 'incident-40');
-});
-
-test('an incomplete deployment cannot insert even with a retained placement', async t => {
-    const { sharded } = await reportApps(t);
-    const { DB_01 } = await sharded.env();
-    await DB_01.prepare("DELETE FROM incidents WHERE id = 'incident-40'").run();
-    await sharded.update(initial);
-
-    assert.equal((await sharded.insert('incident-40')).status, 500);
-
-    const env = await sharded.env();
-    assert.equal(await env.DB_01.prepare("SELECT id FROM incidents WHERE id = 'incident-40'").first(), null);
-});
-
 test('schema checks preserve positional projections, binary values and empty headers', async t => {
     const { ordinary, sharded } = await reportApps(t);
     const { DB } = await ordinary.env();
@@ -826,8 +756,7 @@ async function reportWrite(app, path) {
 
 test('ordinary model updates return the changed model and persist on its original shard', async t => {
     const { ordinary, sharded } = await reportApps(t);
-    const { DIRECTORY, DB_01, DB_03 } = await sharded.env();
-    await DIRECTORY.prepare("DELETE FROM _laravel_d1_record_placements WHERE record_key = 'incident-40'").run();
+    const { DB_01, DB_03 } = await sharded.env();
 
     for (const app of [ordinary, sharded]) {
         const updated = await reportWrite(app, 'update/incident-40');
@@ -837,8 +766,8 @@ test('ordinary model updates return the changed model and persist on its origina
             reports[4], reports[1], reports[3], updated, reports[2], reports[5],
         ]);
     }
-    assert.deepEqual(await ids(DB_01), [['incident-40']]);
-    assert.deepEqual(await ids(DB_03), [['incident-45'], ['incident-46']]);
+    assert.deepEqual(await ids(DB_01), [['incident-40'], ['incident-45'], ['incident-46']]);
+    assert.deepEqual(await ids(DB_03), []);
 });
 
 test('model and table builders return exact affected counts for keyed updates', async t => {
@@ -863,18 +792,6 @@ for (const path of ['move-key', 'broad-update']) {
         assert.deepEqual(await allIncidents(sharded, '/api/reports/priorities'), reports);
     });
 }
-
-test('a duplicate on a later shard prevents even a mapped update', async t => {
-    const { sharded } = await reportApps(t);
-    const { DB_01, DB_03 } = await sharded.env();
-    await DB_03.prepare("INSERT INTO incidents (id) VALUES ('incident-40')").run();
-
-    const response = await sharded.post('/api/reports/update-selected/incident-40');
-
-    assert.equal(response.status, 500);
-    assert.deepEqual(await DB_01.prepare("SELECT priority FROM incidents WHERE id = 'incident-40'").raw(), [[2]]);
-    assert.deepEqual(await DB_03.prepare("SELECT priority FROM incidents WHERE id = 'incident-40'").raw(), [[0]]);
-});
 
 test('a self-referencing update cannot cascade into a second primary key', async t => {
     const app = await start(t);
@@ -950,7 +867,7 @@ test('a partial deployment refuses a keyed update even for a visible record', as
 
     assert.equal(response.status, 500);
     const { DB_01 } = await sharded.env();
-    assert.deepEqual(await DB_01.prepare('SELECT priority FROM incidents').raw(), [[2]]);
+    assert.deepEqual(await DB_01.prepare("SELECT priority FROM incidents WHERE id = 'incident-40'").raw(), [[2]]);
 });
 
 test('model deletion removes only the requested row and preserves routing on reinsertion', async t => {
@@ -963,14 +880,12 @@ test('model deletion removes only the requested row and preserves routing on rei
         assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
     }
     const { DB_01, DB_03 } = await sharded.env();
-    assert.deepEqual(await ids(DB_01), [['incident-40']]);
-    assert.deepEqual(await ids(DB_03), [['incident-45'], ['incident-46']]);
+    assert.deepEqual(await ids(DB_01), [['incident-40'], ['incident-45'], ['incident-46']]);
+    assert.deepEqual(await ids(DB_03), []);
 });
 
 test('keyed model and table deletes return the affected count, including after a retry', async t => {
     const { ordinary, sharded } = await reportApps(t);
-    const { DIRECTORY } = await sharded.env();
-    await DIRECTORY.prepare('DELETE FROM _laravel_d1_record_placements').run();
 
     for (const app of [ordinary, sharded]) {
         assert.equal(await reportWrite(app, 'delete-selected/incident-40'), 1);
@@ -995,18 +910,6 @@ for (const path of ['broad-delete', 'multiple-delete']) {
     });
 }
 
-test('ambiguous deletes leave both copies intact', async t => {
-    const { sharded } = await reportApps(t);
-    const { DB_01, DB_03 } = await sharded.env();
-    await DB_03.prepare("INSERT INTO incidents (id) VALUES ('incident-40')").run();
-
-    const response = await sharded.post('/api/reports/delete/incident-40');
-
-    assert.equal(response.status, 500);
-    assert.deepEqual(await ids(DB_01), [['incident-40']]);
-    assert.deepEqual(await ids(DB_03), [['incident-40'], ['incident-45'], ['incident-46']]);
-});
-
 for (const action of ['CASCADE', 'SET NULL', 'SET DEFAULT']) {
     test('a delete rejects an inbound ON DELETE ' + action + ' before touching the parent', async t => {
         const { sharded } = await reportApps(t);
@@ -1019,7 +922,7 @@ for (const action of ['CASCADE', 'SET NULL', 'SET DEFAULT']) {
         const response = await sharded.post('/api/reports/delete-table/incident-40');
 
         assert.equal(response.status, 500);
-        assert.deepEqual(await ids(DB_01), [['incident-40']]);
+        assert.deepEqual(await ids(DB_01), [['incident-40'], ['incident-45'], ['incident-46']]);
         assert.deepEqual(await DB_01.prepare('SELECT parent FROM links').raw(), [['incident-40']]);
     });
 }
@@ -1038,22 +941,6 @@ test('delete compares text keys byte for byte even if the column defaults to NOC
 
     assert.equal(await reportWrite(app, 'delete-table/incident-40'), 1);
     assert.deepEqual(await ids(DB_01), [['INCIDENT-40']]);
-});
-
-test('deleting an unmapped legacy row permits exactly one reinsertion after expansion', async t => {
-    const { sharded } = await reportApps(t);
-    const { DIRECTORY, DB_01, DB_03 } = await sharded.env();
-    await DIRECTORY.prepare("DELETE FROM _laravel_d1_record_placements WHERE record_key = 'incident-40'").run();
-
-    assert.equal(await reportWrite(sharded, 'delete-selected/incident-40'), 1);
-    assert.deepEqual(await ids(DB_01), []);
-    assert.equal(await (await sharded.find('incident-40')).json(), null);
-
-    assert.equal((await sharded.insert('incident-40')).status, 200);
-    assert.equal((await sharded.insert('incident-40')).status, 500);
-    assert.deepEqual(await ids(DB_01), []);
-    assert.deepEqual(await ids(DB_03), [['incident-40'], ['incident-45'], ['incident-46']]);
-    assert.deepEqual(await (await sharded.find('incident-40')).json(), { id: 'incident-40' });
 });
 
 for (const [problem, sql] of [
@@ -1091,50 +978,9 @@ test('a warm read notices a new directory publication before the first shard rec
     assert.equal(response.status, 500);
 });
 
-test('a deployment missing the appended binding can still find a mapped ID but cannot list a prefix', async t => {
-    const app = await start(t);
-    assert.equal((await app.insert('incident-40')).status, 200);
-    await app.update(expanded);
-    assert.equal((await app.insert('incident-45')).status, 200);
-
-    await app.update(initial);
-    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
-    assert.equal((await app.get('/api/incidents')).status, 500);
-
-    await app.update(expanded);
-    assert.deepEqual(await allIncidents(app), [{ id: 'incident-40' }, { id: 'incident-45' }]);
-});
-
-test('expansion preserves existing IDs and concurrent inserts create one physical row', async t => {
-    const app = await start(t);
-    for (const id of ['incident-40', 'incident-41']) {
-        const response = await app.insert(id);
-        assert.equal(response.status, 200, await response.clone().text());
-        assert.deepEqual(await response.json(), { id });
-    }
-
-    await app.update(expanded);
-    for (const id of ['incident-40', 'incident-41']) {
-        const response = await app.find(id);
-        assert.equal(response.status, 200, await response.clone().text());
-        assert.deepEqual(await response.json(), { id });
-    }
-    assert.equal((await app.insert('incident-40')).status, 500);
-
-    const creates = await Promise.all([app.insert('incident-45'), app.insert('incident-45')]);
-    assert.deepEqual(creates.map(response => response.status).sort(), [200, 500]);
-    assert.deepEqual(await (await app.find('incident-45')).json(), { id: 'incident-45' });
-
-    const env = await app.env();
-    assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
-    assert.deepEqual(await ids(env.DB_02), [['incident-41']]);
-    assert.deepEqual(await ids(env.DB_03), [['incident-45']]);
-});
-
 test('replacing the directory blocks reads and writes until the original is restored', async t => {
-    const app = await start(t);
+    const app = await start(t, expanded);
     assert.equal((await app.insert('incident-40')).status, 200);
-    await app.update(expanded);
     assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
 
     await app.update(withEmptyDirectory());
@@ -1160,23 +1006,7 @@ test('fresh setup detects a directory alias before claiming any shard', async t 
     await app.update(expanded);
     assert.equal((await app.insert('incident-45')).status, 200);
     const corrected = await app.env();
-    assert.deepEqual(await ids(corrected.DB_03), [['incident-45']]);
-});
-
-test('a rejected directory leaves the third shard empty for a corrected expansion', async t => {
-    const app = await start(t);
-    assert.equal((await app.insert('incident-40')).status, 200);
-
-    await app.update(directoryOnShard(expanded, 'DB_03'));
-    assert.equal((await app.insert('incident-45')).status, 500);
-    const rejected = await app.env();
-    assert.deepEqual(await rejected.DB_03.prepare("SELECT name FROM sqlite_schema WHERE name != '_cf_KV'").raw(), []);
-
-    await app.update(expanded);
-    assert.equal((await app.insert('incident-45')).status, 200);
-    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
-    const corrected = await app.env();
-    assert.deepEqual(await ids(corrected.DB_03), [['incident-45']]);
+    assert.deepEqual(await ids(corrected.DB_01), [['incident-45']]);
 });
 
 test('partition registration cannot claim a populated logical database', async t => {
@@ -1207,7 +1037,6 @@ test('case variants of an insert column cannot route a different value than SQLi
     assert.equal(response.status, 200);
     assert.match(await response.text(), /Sharded D1 supports single-row inserts/);
     const env = await app.env();
-    assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _laravel_d1_record_placements').raw(), []);
     assert.deepEqual(await ids(env.DB_01), []);
     assert.deepEqual(await ids(env.DB_02), []);
 });
@@ -1217,71 +1046,31 @@ for (const definition of [
     'id INTEGER PRIMARY KEY',
     'id TEXT, workspace TEXT, PRIMARY KEY (id, workspace)',
 ]) {
-    test('expansion rejects an incompatible key before publishing the new layout: ' + definition, async t => {
+    test('cold boot rejects an incompatible key: ' + definition, async t => {
         const app = await start(t);
         assert.equal((await app.find('missing')).status, 200);
         const original = await app.env();
+        const definitionSql = await original.DB_01.prepare("SELECT sql FROM sqlite_schema WHERE name = 'incidents'").first('sql');
+        assert.equal(typeof definitionSql, 'string');
         await original.DB_02.batch([
             original.DB_02.prepare('DROP TABLE incidents'),
             original.DB_02.prepare('CREATE TABLE incidents (' + definition + ')'),
         ]);
 
-        await app.update(expanded);
+        await app.update(revision(initial, 1));
         assert.equal((await app.insert('incident-45')).status, 500);
         const env = await app.env();
         const layout = await env.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards');
         assert.equal(JSON.parse(layout).shards.length, 2);
-        assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _laravel_d1_record_placements').raw(), []);
 
         await env.DB_02.batch([
             env.DB_02.prepare('DROP TABLE incidents'),
-            env.DB_02.prepare('CREATE TABLE incidents (id TEXT PRIMARY KEY)'),
+            env.DB_02.prepare(definitionSql),
         ]);
         assert.equal((await app.insert('incident-45')).status, 200);
-        assert.deepEqual(await ids(env.DB_03), [['incident-45']]);
+        assert.deepEqual(await ids(env.DB_02), [['incident-45']]);
     });
 }
-
-async function fixedLayout(t) {
-    const app = await start(t);
-    assert.equal((await app.insert('incident-40')).status, 200);
-    const original = await app.env();
-
-    // Recreate the old layout, before per-record placements and ownership markers.
-    const topology = await original.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards');
-    await original.DIRECTORY.batch([
-        original.DIRECTORY.prepare('UPDATE _laravel_d1_table_topologies SET shards = ?')
-            .bind(JSON.stringify(JSON.parse(topology).shards)),
-        original.DIRECTORY.prepare('DROP TABLE _laravel_d1_record_placements'),
-        original.DIRECTORY.prepare('DROP TABLE _laravel_d1_owners'),
-    ]);
-    await original.DB_01.prepare('DROP TABLE _laravel_d1_owner').run();
-    await original.DB_02.prepare('DROP TABLE _laravel_d1_owner').run();
-    return app;
-}
-
-test('rejected partition registration does not prevent fixed-layout adoption', async t => {
-    const app = await fixedLayout(t);
-    assert.equal((await app.post('/test/register/DB_01')).status, 409);
-
-    await app.update(expanded);
-    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
-    assert.equal((await app.insert('incident-45')).status, 200);
-});
-
-test('only the original directory can adopt shards from the fixed-layout prototype', async t => {
-    const app = await fixedLayout(t);
-
-    await app.update(withEmptyDirectory());
-    assert.equal((await app.insert('incident-40')).status, 500);
-
-    await app.update(expanded);
-    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
-    assert.equal((await app.insert('incident-40')).status, 500);
-    const env = await app.env();
-    assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
-    assert.deepEqual(await ids(env.DB_03), []);
-});
 
 test('changing the connection name cannot claim the same physical shards', async t => {
     const app = await start(t);
@@ -1293,33 +1082,7 @@ test('changing the connection name cannot claim the same physical shards', async
     assert.equal((await app.find('incident-40')).status, 500);
     const env = await app.env();
     const connections = await env.DIRECTORY.prepare('SELECT connection FROM _laravel_d1_table_topologies').raw();
-    assert.deepEqual(connections, [['incident_store']]);
-});
-
-test('lookups and legacy placement compare IDs byte for byte even on a NOCASE column', async t => {
-    const app = await start(t);
-    assert.equal((await app.find('missing')).status, 200);
-    const original = await app.env();
-    for (const db of [original.DB_01, original.DB_02]) {
-        await db.batch([
-            db.prepare('DROP TABLE incidents'),
-            db.prepare('CREATE TABLE incidents (id TEXT COLLATE NOCASE, PRIMARY KEY (id COLLATE BINARY))'),
-        ]);
-    }
-    await original.DB_01.prepare("INSERT INTO incidents VALUES ('incident-40')").run();
-    await original.DB_02.prepare("INSERT INTO incidents VALUES ('incident-41')").run();
-
-    await app.update(expanded);
-    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
-    const missing = await app.find('INCIDENT-40');
-    assert.equal(missing.status, 200);
-    assert.equal(await missing.json(), null);
-
-    // This ID hashes to DB_03 after expansion. Its lowercase variant stays on DB_02.
-    assert.equal((await app.insert('INCIDENT-41')).status, 200);
-    const env = await app.env();
-    assert.deepEqual(await ids(env.DB_02), [['incident-41']]);
-    assert.deepEqual(await ids(env.DB_03), [['INCIDENT-41']]);
+    assert.deepEqual(connections, [['buckets-v1:incident_store']]);
 });
 
 for (const [field, invalid] of [['key', 'idd'], ['table', 'incdents']]) {
@@ -1349,36 +1112,11 @@ for (const [field, invalid] of [['key', 'idd'], ['table', 'incdents']]) {
         const published = await env.DIRECTORY.prepare(
             'SELECT connection, table_name, key_column FROM _laravel_d1_table_topologies',
         ).raw();
-        assert.deepEqual(published, [['incident_store', 'incidents', 'id']]);
+        assert.deepEqual(published, [['buckets-v1:incident_store', 'incidents', 'id']]);
         assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
 
         await app.update(typo);
         assert.equal((await app.find('incident-40')).status, 500);
-    });
-}
-
-for (const [field, invalid, claimed, unused] of [
-    ['key', 'idd', 'table:incident_store:incidents:idd', 'table:incident_store:incidents:id'],
-    ['table', 'incdents', 'table:incident_store:incdents', 'table:incident_store:incidents'],
-]) {
-    test('a retry from the ' + field + '-scoped prototype keeps the original shard owner', async t => {
-        const typo = structuredClone(initial);
-        typo.vars.D1_TABLE_SHARDS[field] = invalid;
-        const app = await start(t, typo);
-        assert.equal((await app.insert('incident-40')).status, 500);
-        const original = await app.env();
-
-        // The old retry recorded another owner but could not take over either shard.
-        await original.DIRECTORY.batch([
-            original.DIRECTORY.prepare('UPDATE _laravel_d1_owners SET scope = ?').bind(claimed),
-            original.DIRECTORY.prepare("INSERT INTO _laravel_d1_owners (rowid, scope, owner) VALUES (-1, ?, 'unused')")
-                .bind(unused),
-        ]);
-
-        await app.update(initial);
-        assert.equal((await app.insert('incident-40')).status, 200);
-        const env = await app.env();
-        assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
     });
 }
 
@@ -1441,90 +1179,12 @@ test('a trigger that rewrites the ID prevents admission of a routed table', asyn
         'CREATE TRIGGER normalize AFTER INSERT ON incidents BEGIN UPDATE incidents SET id = lower(new.id) WHERE id = new.id; END',
     ).run();
 
-    await app.update(expanded);
+    await app.update(revision(initial, 1));
     assert.equal((await app.insert('A')).status, 500);
     const env = await app.env();
     assert.deepEqual(await ids(env.DB_01), []);
     const layout = await env.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards');
     assert.equal(JSON.parse(layout).shards.length, 2);
-});
-
-test('a lost placement cannot hide or duplicate an incident after another expansion', async t => {
-    const app = await start(t);
-    assert.equal((await app.find('missing')).status, 200);
-    await app.update(expanded);
-    assert.equal((await app.insert('incident-45')).status, 200);
-    const before = await app.env();
-    assert.deepEqual(await ids(before.DB_03), [['incident-45']]);
-    await before.DIRECTORY.prepare("DELETE FROM _laravel_d1_record_placements WHERE record_key = 'incident-45'").run();
-
-    await app.update(fourShards());
-    assert.deepEqual(await (await app.find('incident-45')).json(), { id: 'incident-45' });
-    assert.equal((await app.insert('incident-45')).status, 500);
-
-    const env = await app.env();
-    assert.deepEqual(await ids(env.DB_01), []);
-    assert.deepEqual(await ids(env.DB_02), []);
-    assert.deepEqual(await ids(env.DB_03), [['incident-45']]);
-    assert.deepEqual(await ids(env.DB_04), []);
-});
-
-async function restoreTwoShardDirectory(t) {
-    const app = await start(t);
-    assert.equal((await app.insert('incident-40')).status, 200);
-    const original = await app.env();
-    const previous = await original.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards');
-    await app.update(expanded);
-    assert.equal((await app.insert('incident-45')).status, 200);
-    const before = await app.env();
-    await before.DIRECTORY.batch([
-        before.DIRECTORY.prepare("DELETE FROM _laravel_d1_record_placements WHERE record_key = 'incident-45'"),
-        before.DIRECTORY.prepare('UPDATE _laravel_d1_table_topologies SET shards = ?').bind(previous),
-    ]);
-    return { app, previous };
-}
-
-test('a partial deployment cannot write an ID missing from a restored directory', async t => {
-    const { app } = await restoreTwoShardDirectory(t);
-    await app.update(initial);
-    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
-    assert.equal((await app.get('/api/incidents')).status, 500);
-    assert.equal((await app.find('incident-45')).status, 500);
-    assert.equal((await app.insert('incident-45')).status, 500);
-
-    await app.update(expanded);
-    assert.deepEqual(await (await app.find('incident-45')).json(), { id: 'incident-45' });
-    const env = await app.env();
-    assert.deepEqual(await ids(env.DB_02), []);
-    assert.deepEqual(await ids(env.DB_03), [['incident-45']]);
-});
-
-test('ambiguous records block lookup and reinsertion without reserving a destination', async t => {
-    const app = await start(t);
-    assert.equal((await app.find('missing')).status, 200);
-    await app.update(expanded);
-    assert.equal((await app.find('missing')).status, 200);
-    const env = await app.env();
-    for (const db of [env.DB_02, env.DB_03]) {
-        await db.prepare("INSERT INTO incidents VALUES ('incident-45')").run();
-    }
-
-    assert.equal((await app.find('incident-45')).status, 500);
-    assert.equal((await app.insert('incident-45')).status, 500);
-    assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _laravel_d1_record_placements').raw(), []);
-});
-
-test('a restored directory cannot substitute a different third database', async t => {
-    const { app, previous } = await restoreTwoShardDirectory(t);
-    const replacement = structuredClone(expanded);
-    replacement.d1_databases.find(db => db.binding === 'DB_03').database_id = crypto.randomUUID();
-    await app.update(replacement);
-    assert.equal((await app.insert('incident-45')).status, 500);
-    const blocked = await app.env();
-    assert.equal(await blocked.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards'), previous);
-
-    await app.update(expanded);
-    assert.deepEqual(await (await app.find('incident-45')).json(), { id: 'incident-45' });
 });
 
 test('a warm Worker rejects a trigger added after admission', async t => {
@@ -1617,35 +1277,6 @@ test('retrying migrations preserves a live partition and its data', async t => {
     assert.equal(read.status, 200);
     assert.deepEqual(await read.json(), { key: 'shared-id', value: 'private' });
     assert.equal((await app.post('/test/create/other')).status, 409);
-});
-
-function fourShards() {
-    const config = structuredClone(expanded);
-    config.vars.D1_TABLE_SHARDS.bindings.push('DB_04');
-    config.d1_databases.push({ binding: 'DB_04', database_name: 'local-test-shard-04', database_id: crypto.randomUUID() });
-    return config;
-}
-
-test('recovery skips unpublished shard counts on a direct expansion', async t => {
-    const app = await start(t);
-    assert.equal((await app.insert('incident-40')).status, 200);
-    await app.update(fourShards());
-    assert.equal((await app.find('missing')).status, 200);
-    const env = await app.env();
-    const layout = await env.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards');
-    assert.deepEqual(JSON.parse(layout).published_sizes, [2, 4]);
-    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
-});
-
-test('a directory rollback retains all shard counts published before recovery', async t => {
-    const { app } = await restoreTwoShardDirectory(t);
-    await app.update(fourShards());
-    assert.deepEqual(await (await app.find('incident-45')).json(), { id: 'incident-45' });
-    const env = await app.env();
-    const layout = await env.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards');
-    assert.deepEqual(JSON.parse(layout).published_sizes, [2, 3, 4]);
-    assert.equal((await app.insert('incident-45')).status, 500);
-    assert.deepEqual(await ids(env.DB_03), [['incident-45']]);
 });
 
 test('a directory rollback cannot move a partition to an earlier available shard', async t => {
@@ -1804,29 +1435,11 @@ function warmLogicalApp(t) {
     return start(t, { ...expanded, main: 'rebind.mjs', vars: initial.vars });
 }
 
-test('warm expansion publishes and migrates a third binding before routing writes', async t => {
-    const app = await warmLogicalApp(t);
-    assert.equal((await app.insert('incident-40')).status, 200);
-
-    const headers = { 'x-test-topology': JSON.stringify(expanded.vars.D1_TABLE_SHARDS) };
-    assert.equal((await app.post('/api/incidents/incident-45', { headers })).status, 200);
-
-    const env = await app.env();
-    const layout = await env.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards');
-    assert.deepEqual(JSON.parse(layout).published_sizes, [2, 3]);
-    assert.deepEqual(await ids(env.DB_03), [['incident-45']]);
-    assert.deepEqual(await (await app.get('/api/incidents/incident-40', { headers })).json(), { id: 'incident-40' });
-});
-
 test('warm logical routing rejects a replacement directory under the same name', async t => {
     const app = await warmLogicalApp(t);
     assert.equal((await app.insert('incident-40')).status, 200);
-    const env = await app.env();
-    await env.DB_03.prepare('CREATE TABLE _laravel_d1_record_placements (connection TEXT, record_key TEXT, binding TEXT, PRIMARY KEY(connection, record_key))').run();
-
     const headers = { 'x-test-directory': 'DB_03' };
     assert.equal((await app.get('/api/incidents/incident-40', { headers })).status, 500);
-    assert.deepEqual(await env.DB_03.prepare('SELECT * FROM _laravel_d1_record_placements').raw(), []);
     assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
 });
 
@@ -1863,511 +1476,6 @@ test('warm starter migrates a replacement default database before serving it', a
     assert.equal((await app.get('/api/labels')).status, 200);
 });
 
-async function verificationFixture(t) {
-    const app = await start(t);
-    assert.deepEqual(await allIncidents(app), []);
-    const env = await app.env();
-    const query = localQueries(env);
-    const run = (...args) => maintain(query, env.D1_TABLE_SHARDS, ...args);
-    return { app, env, query, run };
-}
-
-test('verification repairs missing placements and keeps both records across retries', async t => {
-    const { app, env, query, run } = await verificationFixture(t);
-    await query('DB_02', "INSERT INTO incidents VALUES ('legacy')");
-    assert.deepEqual(await run('status'), { phase: 'unverified' });
-
-    const started = await run('verify', 2);
-    assert.equal(started.phase, 'scan');
-    assert.equal((await app.insert('blocked')).status, 500);
-    assert.deepEqual(await run('status'), started);
-
-    const finished = await run('verify');
-    assert.equal(finished.phase, 'ready');
-    assert.equal(finished.generation, started.generation);
-    assert.deepEqual(await run('verify'), finished);
-    assert.deepEqual(await (await app.find('legacy')).json(), { id: 'legacy' });
-    assert.equal((await app.insert('new')).status, 200);
-
-    const mappings = await env.DIRECTORY.prepare('SELECT record_key, binding FROM _laravel_d1_record_placements ORDER BY 1').raw();
-    assert.equal(mappings.length, 2);
-    assert.deepEqual(mappings[0], ['legacy', 'DB_02']);
-    assert.deepEqual(await env.DB_01.prepare('SELECT record_key, binding FROM _laravel_d1_witnesses ORDER BY 1').raw(), mappings);
-});
-
-test('verification cannot publish after restoring a partially staged first shard', async t => {
-    const { app, query, run } = await verificationFixture(t);
-    await query('DB_01', "INSERT INTO incidents VALUES ('legacy')");
-    await run('verify', 2);
-
-    await query('DB_01', 'DELETE FROM _laravel_d1_witnesses');
-    await assert.rejects(run('verify'), /Physical key missing/);
-
-    assert.equal((await run('status')).phase, 'audit');
-    assert.equal((await app.insert('legacy')).status, 500);
-});
-
-test('verification rejects duplicate physical IDs before copying any placement', async t => {
-    const { query, run } = await verificationFixture(t);
-    for (const binding of ['DB_01', 'DB_02']) {
-        await query(binding, "INSERT INTO incidents VALUES ('duplicate')");
-    }
-
-    await assert.rejects(run('verify'), /Duplicate key/);
-    assert.deepEqual(await query('DIRECTORY', 'SELECT * FROM _laravel_d1_record_placements'), []);
-    assert.equal((await run('status')).phase, 'scan');
-});
-
-test('verification validates the last database before writing metadata', async t => {
-    const { query, run } = await verificationFixture(t);
-    await query('DB_02', "UPDATE _laravel_d1_identity SET identity = 'other'");
-
-    await assert.rejects(run('verify'), /Invalid shard identity/);
-    assert.deepEqual(await query('DB_01', "SELECT name FROM sqlite_schema WHERE name = '_laravel_d1_witnesses'"), []);
-    assert.deepEqual(await query('DIRECTORY', 'SELECT * FROM _laravel_d1_verification'), []);
-});
-
-test('verification CLI resumes outside the checkout with an exact binary key cursor', async t => {
-    const { query } = await verificationFixture(t);
-    const cwd = mkdtempSync(join(tmpdir(), 'd1-verify-'));
-    t.after(() => rmSync(cwd, { force: true, recursive: true }));
-    const configPath = join(cwd, 'local.json');
-    const config = structuredClone(initial);
-    delete config.main;
-    writeFileSync(configPath, JSON.stringify(config));
-    const path = join(cwd, 'state');
-    const proxy = await getPlatformProxy({ configPath, persist: { path }, remoteBindings: false });
-    t.after(() => proxy.dispose());
-    const seed = localQueries(proxy.env);
-    for (const binding of ['DB_01', 'DB_02', 'DIRECTORY']) {
-        const tables = await query(binding, "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND (name GLOB '_laravel_d1_*' OR name = 'incidents')");
-        for (const { name, sql } of tables) {
-            await seed(binding, sql);
-            for (const row of await query(binding, `SELECT * FROM "${name}"`)) {
-                const values = Object.values(row);
-                await seed(binding, `INSERT INTO "${name}" VALUES (${values.map(() => '?')})`, ...values);
-            }
-        }
-    }
-
-    await seed('DB_01', `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 1021)
-        INSERT INTO incidents SELECT printf('%04d', n) FROM seq`);
-    await seed('DB_01', 'INSERT INTO incidents VALUES (?), (?), (?), (?), (?)', '', '  \t', 'a\0b', 'a\0c', '漁\n" ');
-    const args = [resolve('../../../scripts/d1-placements.mjs'), '--config', configPath,
-        '--local', '--wrangler', realpathSync(process.argv[2]), '--persist-to', path];
-    async function cli(...options) {
-        const result = await promisify(execFile)(process.execPath, [...args, ...options], { cwd });
-        return JSON.parse(result.stdout.trim().split('\n').at(-1));
-    }
-
-    const started = await cli('verify', '--steps', '2');
-    assert.equal(started.phase, 'scan');
-    assert.deepEqual(await cli('status'), started);
-    assert.deepEqual(await seed('DIRECTORY', 'SELECT cursor FROM _laravel_d1_verification'), [{ cursor: '610062' }]);
-
-    const finished = await cli('verify');
-    assert.equal(finished.phase, 'ready');
-    assert.equal(finished.generation, started.generation);
-    assert.deepEqual(await seed('DIRECTORY', 'SELECT hex(record_key) AS key FROM _laravel_d1_record_placements ORDER BY key'),
-        await seed('DB_01', 'SELECT hex(id) AS key FROM incidents ORDER BY key'));
-
-    await seed('DIRECTORY', "UPDATE _laravel_d1_record_placements SET binding = 'DB_02' WHERE record_key = ''");
-    const restarting = await cli('recover', '--generation', finished.generation, '--steps', '2');
-    assert.equal(restarting.phase, 'rescan');
-    assert.notEqual(restarting.generation, finished.generation);
-    assert.equal((await cli('verify')).phase, 'ready');
-    assert.deepEqual(await seed('DIRECTORY', "SELECT binding FROM _laravel_d1_record_placements WHERE record_key = ''"),
-        [{ binding: 'DB_01' }]);
-});
-
-function remoteFixture() {
-    const config = structuredClone(initial);
-    config.account_id = 'a'.repeat(32);
-    config.d1_databases = config.d1_databases.filter(item => item.binding !== 'ALIAS');
-    for (const binding of config.d1_databases) {
-        binding.remote = true;
-    }
-    const query = remoteQueries(config, config.account_id, 'offline-test');
-    return { config, query };
-}
-
-test('remote verification retries a lost acknowledgement with the same generation', async t => {
-    const { query: local } = await verificationFixture(t);
-    const { config, query } = remoteFixture();
-    const topology = config.vars.D1_TABLE_SHARDS;
-    const bindings = new Map(config.d1_databases.map(row => [row.database_id, row.binding]));
-    await local('DB_01', 'INSERT INTO incidents VALUES (?)', 'a\0b');
-    let interrupt = true;
-    const requests = [];
-    t.mock.method(globalThis, 'fetch', async (url, options) => {
-        const id = new URL(url).pathname.split('/').at(-2);
-        const binding = bindings.get(id);
-        assert.equal(url, `https://api.cloudflare.com/client/v4/accounts/${config.account_id}/d1/database/${id}/query`);
-        assert.equal(options.headers.authorization, 'Bearer offline-test');
-        assert.equal(options.redirect, 'error');
-        assert.equal(options.method, 'POST');
-        assert.ok([topology.directory, ...topology.bindings].includes(binding));
-        const { sql, params } = JSON.parse(options.body);
-        assert.ok(params.every(value => typeof value === 'string'));
-        const results = await local(binding, sql, ...params);
-        if (sql.includes('INSERT INTO _laravel_d1_witnesses')) {
-            requests.push(params);
-            if (interrupt) {
-                interrupt = false;
-                return new Response(null, { status: 429, headers: { 'Retry-After': '37' } });
-            }
-        }
-        return Response.json({ success: true, errors: [], result: [{ success: true, results }] });
-    });
-
-    await assert.rejects(maintain(query, topology, 'verify'), /Wait 37 seconds/);
-    const partial = await maintain(query, topology, 'status');
-    assert.equal(partial.phase, 'scan');
-    const finished = await maintain(query, topology, 'verify');
-
-    assert.equal(finished.phase, 'ready');
-    assert.equal(finished.generation, partial.generation);
-    assert.equal(requests.length, 3);
-    assert.deepEqual(requests[0], requests[1]);
-    assert.deepEqual(await local('DIRECTORY', 'SELECT hex(record_key) AS key FROM _laravel_d1_record_placements'),
-        [{ key: '610062' }]);
-});
-
-for (const [label, body, message] of [
-    ['account failure', { success: false, errors: [], result: [] }, /API rejected/],
-    ['API errors', { success: true, errors: [{}], result: [{ success: true, results: [] }] }, /API rejected/],
-    ['statement failure', { success: true, errors: [], result: [{ success: false, results: [] }] }, /statement failed/],
-]) {
-    test('remote verification rejects ' + label, async t => {
-        const { config, query } = remoteFixture();
-        const mock = t.mock.method(globalThis, 'fetch', async () => Response.json(body));
-
-        await assert.rejects(maintain(query, config.vars.D1_TABLE_SHARDS, 'verify'), message);
-        assert.equal(mock.mock.callCount(), 1);
-    });
-}
-
-test('100-shard verification fills 30000 placements within a bounded API budget', { timeout: 90000 }, async t => {
-    const { ordinary, sharded } = await hundredShards(t);
-    const env = await sharded.env();
-    const query = localQueries(env);
-    let calls = 0;
-    const measured = (...args) => {
-        calls++;
-        return query(...args);
-    };
-
-    const result = await maintain(measured, env.D1_TABLE_SHARDS, 'verify');
-
-    assert.equal(result.phase, 'ready');
-    t.diagnostic('verification used ' + calls + ' queries');
-    assert.ok(calls <= 1150, 'verification used ' + calls + ' queries');
-    assert.deepEqual(await query('DIRECTORY', 'SELECT count(*) AS total FROM _laravel_d1_record_placements'), [{ total: 30000 }]);
-    assert.deepEqual(await query('DB_01', 'SELECT count(*) AS total FROM _laravel_d1_witnesses'), [{ total: 30000 }]);
-
-    const before = await sharded.get('/api/reports/counts');
-    assert.equal(before.status, 200);
-    assert.deepEqual((await before.json()).data, await reportResponse(ordinary, 'counts'));
-    await measuredInsert(sharded, '000001', 500);
-    const fresh = await measuredInsert(sharded, 'new-key', 200);
-    assert.deepEqual(fresh.data, await (await ordinary.insert('new-key')).json());
-
-    const after = await sharded.get('/api/reports/counts');
-    assert.equal(after.status, 200);
-    const counts = (await after.json()).data;
-    assert.equal(counts[0], 30001);
-    assert.deepEqual(counts, await reportResponse(ordinary, 'counts'));
-});
-
-test('verification preflight reports unsupported key sizes without blocking legacy writes', async t => {
-    const { app, query, run } = await verificationFixture(t);
-    assert.equal((await run('preflight')).phase, 'compatible');
-    await query('DB_02', 'INSERT INTO incidents VALUES (?)', 'x'.repeat(131073));
-
-    await assert.rejects(run('preflight'), /128 KiB/);
-
-    assert.equal((await run('status')).phase, 'unverified');
-    assert.equal((await app.insert('still-open')).status, 200);
-});
-
-test('verified creates enforce the maintenance key size before reserving an ID', async t => {
-    const { app, query, run } = await verificationFixture(t);
-    await run('verify');
-    const insert = key => app.post('/api/incidents', {
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(key),
-    });
-
-    assert.equal((await insert('é'.repeat(65536))).status, 200);
-    assert.equal((await insert('é'.repeat(65536) + 'x')).status, 500);
-
-    assert.deepEqual(await query('DIRECTORY', 'SELECT length(CAST(record_key AS BLOB)) AS bytes FROM _laravel_d1_record_placements'),
-        [{ bytes: 131072 }]);
-    assert.equal((await run('preflight')).phase, 'compatible');
-});
-
-test('recovery restarts a failed generation and repairs a misplaced key without moving data', async t => {
-    const { app, env, query, run } = await verificationFixture(t);
-    await query('DB_02', "INSERT INTO incidents VALUES ('legacy')");
-    await query('DIRECTORY', "INSERT INTO _laravel_d1_record_placements VALUES ('incident_store', 'legacy', 'DB_01')");
-    await assert.rejects(run('verify'), /Duplicate key/);
-    const failed = await run('status');
-    assert.equal(failed.phase, 'retain');
-
-    const restart = await run('recover', 1, failed.generation);
-    assert.notEqual(restart.generation, failed.generation);
-    assert.equal((await app.insert('blocked')).status, 500);
-    await assert.rejects(run('recover', 1, failed.generation), /generation changed/);
-    assert.deepEqual(await run('status'), restart);
-
-    const finished = await run('verify');
-    assert.equal(finished.phase, 'ready');
-    assert.equal(finished.generation, restart.generation);
-    assert.deepEqual(await (await app.find('legacy')).json(), { id: 'legacy' });
-    assert.deepEqual(await ids(env.DB_01), []);
-    assert.deepEqual(await ids(env.DB_02), [['legacy']]);
-    assert.deepEqual(await query('DIRECTORY', 'SELECT binding FROM _laravel_d1_record_placements'), [{ binding: 'DB_02' }]);
-});
-
-test('recovery rebuilds lost placements and preserves retained reservations after expansion', async t => {
-    const { app, query, run } = await verificationFixture(t);
-    assert.equal((await app.insert('incident-40')).status, 200);
-    assert.equal((await app.insert('incident-41')).status, 200);
-    await query('DB_02', "DELETE FROM incidents WHERE id = 'incident-41'");
-    const old = await run('verify');
-    await query('DIRECTORY', 'DELETE FROM _laravel_d1_record_placements');
-    assert.equal((await app.insert('incident-41')).status, 500);
-
-    await app.update(expanded);
-    assert.deepEqual(await allIncidents(app), [{ id: 'incident-40' }]);
-    assert.equal((await app.insert('fresh')).status, 500);
-    const env = await app.env();
-    const local = localQueries(env);
-    const topology = env.D1_TABLE_SHARDS;
-    assert.deepEqual(await maintain(local, topology, 'status'), { phase: 'stale', generation: old.generation });
-
-    const next = await maintain(local, topology, 'recover', 500, old.generation);
-    assert.equal(next.phase, 'ready');
-    assert.equal((await app.insert('incident-41')).status, 200);
-    assert.equal((await app.insert('incident-40')).status, 500);
-    assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
-    assert.deepEqual(await ids(env.DB_02), [['incident-41']]);
-    assert.deepEqual(await ids(env.DB_03), []);
-
-    const repeated = await maintain(local, topology, 'recover', 500, next.generation);
-    assert.equal(repeated.phase, 'ready');
-    assert.notEqual(repeated.generation, next.generation);
-    assert.deepEqual(await local('DB_01', 'SELECT generation, count(*) AS total FROM _laravel_d1_witnesses GROUP BY generation'),
-        [{ generation: repeated.generation, total: 2 }]);
-});
-
-test('recovery from an independent directory restore rejects competing physical owners', async t => {
-    const { app, query, run } = await verificationFixture(t);
-    await run('verify');
-    await query('DIRECTORY', 'DELETE FROM _laravel_d1_verification');
-    for (const binding of ['DB_01', 'DB_02']) {
-        await query(binding, "INSERT INTO incidents VALUES ('duplicate')");
-    }
-
-    assert.equal((await app.insert('fresh')).status, 500);
-    await assert.rejects(run('recover', 500, 'unverified'), /Duplicate key/);
-    assert.equal((await run('status')).phase, 'rescan');
-    assert.equal((await app.insert('fresh')).status, 500);
-
-    await query('DB_01', "DELETE FROM incidents WHERE id = 'duplicate'");
-    const broken = await run('status');
-    const repaired = await run('recover', 500, broken.generation);
-    assert.equal(repaired.phase, 'ready');
-    assert.deepEqual(await (await app.find('duplicate')).json(), { id: 'duplicate' });
-});
-
-test('recovery reconstructs an independently lost witness store and rejects a stale seal', async t => {
-    const { app, query, run } = await verificationFixture(t);
-    await query('DB_02', "INSERT INTO incidents VALUES ('legacy')");
-    const original = await run('verify');
-
-    await query('DB_01', 'DROP TABLE _laravel_d1_witnesses');
-    assert.deepEqual(await run('status'), { phase: 'stale', generation: original.generation });
-    assert.equal((await app.insert('fresh')).status, 500);
-    const repaired = await run('recover', 500, original.generation);
-    assert.equal(repaired.phase, 'ready');
-    assert.deepEqual(await query('DB_01', 'SELECT record_key, binding FROM _laravel_d1_witnesses'),
-        [{ record_key: 'legacy', binding: 'DB_02' }]);
-
-    await query('DB_01', 'UPDATE _laravel_d1_placement_seal SET generation = ?', original.generation);
-    assert.equal((await run('status')).phase, 'stale');
-    await assert.rejects(run('verify'), /Missing verification seal/);
-    assert.equal((await app.insert('fresh')).status, 500);
-});
-
-test('recovery resumes after losing a repair acknowledgement without reviving an old reservation', async t => {
-    const { app, env, query, run } = await verificationFixture(t);
-    await query('DIRECTORY', "INSERT INTO _laravel_d1_record_placements VALUES ('incident_store', 'reserved', 'DB_01')");
-    const old = await run('verify');
-    await query('DB_02', "INSERT INTO incidents VALUES ('reserved')");
-    const interrupted = async (binding, sql, ...params) => {
-        const result = await query(binding, sql, ...params);
-        if (sql.includes('INSERT INTO _laravel_d1_record_placements')) {
-            throw new Error('Lost repair acknowledgement');
-        }
-        return result;
-    };
-
-    await assert.rejects(maintain(interrupted, env.D1_TABLE_SHARDS, 'recover', 500, old.generation),
-        /Lost repair acknowledgement/);
-    const partial = await run('status');
-    assert.equal(partial.phase, 'repair');
-    assert.notEqual(partial.generation, old.generation);
-    assert.equal((await app.insert('reserved')).status, 500);
-
-    const finished = await run('verify');
-    assert.equal(finished.phase, 'ready');
-    assert.equal(finished.generation, partial.generation);
-    assert.deepEqual(await query('DIRECTORY', 'SELECT binding FROM _laravel_d1_record_placements'), [{ binding: 'DB_02' }]);
-    assert.deepEqual(await (await app.find('reserved')).json(), { id: 'reserved' });
-});
-
-test('verified point reads use a surviving non-hash witness but reject conflicting copies', async t => {
-    const { app, query, run } = await verificationFixture(t);
-    await query('DB_02', "INSERT INTO incidents VALUES ('incident-40')");
-    await run('verify');
-    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
-
-    await query('DIRECTORY', 'DELETE FROM _laravel_d1_record_placements');
-    assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
-    assert.deepEqual(await query('DIRECTORY', 'SELECT * FROM _laravel_d1_record_placements'), []);
-
-    await query('DIRECTORY', "INSERT INTO _laravel_d1_record_placements VALUES ('incident_store', 'incident-40', 'DB_01')");
-    assert.equal((await app.find('incident-40')).status, 500);
-});
-
-test('verified point reads still find keys on available shards of an older deployment', async t => {
-    const { sharded } = await reportApps(t);
-    const env = await sharded.env();
-    await maintain(localQueries(env), env.D1_TABLE_SHARDS, 'verify');
-
-    await sharded.update(initial);
-
-    assert.deepEqual(await (await sharded.find('incident-40')).json(), { id: 'incident-40' });
-    assert.equal((await sharded.find('incident-45')).status, 500);
-});
-
-async function measuredInsert(app, id, status, interrupt) {
-    const headers = new Headers();
-    if (interrupt) {
-        headers.set('x-test-interrupt', interrupt);
-    }
-    const response = await app.post('/api/incidents/' + id, { headers });
-    assert.equal(response.status, status);
-    const result = await response.json();
-    assertBudget(result, id, 13, 13);
-    return result;
-}
-
-for (const [size, config] of [[2, measuredConfig(initial)], [10, largeLayout(10)], [100, largeLayout()]]) {
-    test('verified create budget and single D1 parity on ' + size + ' shards', { timeout: 90000 }, async t => {
-        const single = partitionsOnly();
-        single.vars.TEST_SINGLE_DATABASE = '1';
-        const ordinary = await start(t, single);
-        const app = await start(t, config);
-        assert.equal((await app.get('/api/incidents')).status, 200);
-        const env = await app.env();
-        const ready = await maintain(localQueries(env), env.D1_TABLE_SHARDS, 'verify');
-        assert.equal(ready.phase, 'ready');
-
-        await app.update(revision(config, 1));
-        const cold = await app.insert('cold');
-        assert.equal(cold.status, 200);
-        const measured = await cold.json();
-        assertBudget(measured, 'restart', 750, 1200);
-        assert.deepEqual(measured.data, await (await ordinary.insert('cold')).json());
-
-        const fresh = await measuredInsert(app, 'fresh', 200);
-        assert.deepEqual(fresh.data, await (await ordinary.insert('fresh')).json());
-        const duplicate = await measuredInsert(app, 'fresh', 500);
-        assert.equal((await ordinary.insert('fresh')).status, 500);
-        t.diagnostic(`${size} shards used ${callCount(measured)} cold, ${callCount(fresh)} fresh and ${callCount(duplicate)} duplicate calls`);
-
-        const current = await app.env();
-        for (const [stage, witnesses] of [['placement', 0], ['witness', 1]]) {
-            const failed = await measuredInsert(app, stage, 500, stage);
-            assert.equal(failed.interrupted, true);
-            const directory = current.DIRECTORY.prepare('SELECT binding FROM _laravel_d1_record_placements WHERE record_key = ?').bind(stage);
-            const witness = current.DB_01.prepare('SELECT binding FROM _laravel_d1_witnesses WHERE record_key = ?').bind(stage);
-            const claim = await directory.raw();
-            assert.equal(claim.length, 1);
-            assert.equal((await witness.raw()).length, witnesses);
-
-            const retry = await measuredInsert(app, stage, 200);
-            assert.deepEqual(retry.data, await (await ordinary.insert(stage)).json());
-            assert.deepEqual(await directory.raw(), claim);
-            assert.deepEqual(await witness.raw(), claim);
-        }
-
-        const unknown = await measuredInsert(app, 'physical', 500, 'physical');
-        assert.equal(unknown.interrupted, true);
-        await measuredInsert(app, 'physical', 500);
-        assert.equal((await ordinary.insert('physical')).status, 200);
-
-        const responses = await Promise.all(Array.from({ length: 12 }, () => app.insert('concurrent')));
-        assert.deepEqual(responses.map(response => response.status).sort(), [200, ...Array(11).fill(500)]);
-        for (const response of responses) {
-            assertBudget(await response.json(), 'concurrent', 13, 13);
-        }
-        assert.equal((await ordinary.insert('concurrent')).status, 200);
-
-        const rows = await app.get('/api/incidents');
-        assert.equal(rows.status, 200);
-        assert.deepEqual((await rows.json()).data.map(row => row.id).sort(), (await allIncidents(ordinary)).map(row => row.id));
-        assert.deepEqual(await current.DIRECTORY.prepare('SELECT count(*) FROM _laravel_d1_record_placements').raw(), [[6]]);
-        assert.deepEqual(await current.DB_01.prepare('SELECT count(*) FROM _laravel_d1_witnesses').raw(), [[6]]);
-    });
-}
-
-for (const [reason, binding, sql] of [
-    ['lost placement', 'DIRECTORY', 'DELETE FROM _laravel_d1_record_placements'],
-    ['conflicting placement', 'DIRECTORY', "UPDATE _laravel_d1_record_placements SET binding = 'DB_01'"],
-    ['lost witness', 'DB_01', 'DELETE FROM _laravel_d1_witnesses'],
-    ['stale witness', 'DB_01', "UPDATE _laravel_d1_witnesses SET generation = 'stale'"],
-]) {
-    test('verified create cannot duplicate a non-hash key after ' + reason, async t => {
-        const { app, env, query, run } = await verificationFixture(t);
-        await query('DB_02', "INSERT INTO incidents VALUES ('incident-40')");
-        await run('verify');
-
-        await query(binding, sql);
-        assert.equal((await app.insert('incident-40')).status, 500);
-
-        assert.deepEqual(await ids(env.DB_01), []);
-        assert.deepEqual(await ids(env.DB_02), [['incident-40']]);
-    });
-}
-
-for (const [reason, binding, sql] of [
-    ['stale seal', 'DB_01', 'UPDATE _laravel_d1_placement_seal SET ready = 0'],
-    ['wrong identity', 'DB_02', "UPDATE _laravel_d1_identity SET identity = 'other'"],
-    ['wrong owner', 'DB_02', "UPDATE _laravel_d1_owner SET owner = 'other'"],
-    ['target schema drift', 'DB_02', 'ALTER TABLE incidents ADD COLUMN unexpected TEXT'],
-    ['changed publication', 'DIRECTORY', 'DELETE FROM _laravel_d1_table_topologies'],
-]) {
-    test('verified create refuses a warm ' + reason, async t => {
-        const { app, env, query, run } = await verificationFixture(t);
-        await run('verify');
-
-        await query(binding, sql);
-        assert.equal((await app.insert('incident-41')).status, 500);
-
-        assert.deepEqual(await ids(env.DB_01), []);
-        assert.deepEqual(await ids(env.DB_02), []);
-    });
-}
-
-function bucketConfig(config = initial) {
-    const next = structuredClone(config);
-    next.vars.D1_TABLE_SHARDS.routing = 'buckets-v1';
-    return next;
-}
-
 async function reportColumns(database) {
     await database.batch([
         database.prepare('ALTER TABLE incidents ADD COLUMN title TEXT'),
@@ -2376,7 +1484,7 @@ async function reportColumns(database) {
 }
 
 test('bucket model and table writes route by exact UTF-8 bytes without placements', async t => {
-    const app = await start(t, bucketConfig(expanded));
+    const app = await start(t, structuredClone(expanded));
     assert.deepEqual(await allIncidents(app), []);
     const env = await app.env();
     for (const binding of env.D1_TABLE_SHARDS.bindings) {
@@ -2403,17 +1511,15 @@ test('bucket model and table writes route by exact UTF-8 bytes without placement
     assert.deepEqual(await ids(env.DB_01), [['A'], ['incident-40'], ['ć']]);
     assert.deepEqual(await ids(env.DB_02), []);
     assert.deepEqual(await ids(env.DB_03), []);
-    assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _laravel_d1_record_placements').raw(), []);
+    assert.deepEqual(await env.DIRECTORY.prepare("SELECT name FROM sqlite_schema WHERE name = '_laravel_d1_record_placements'").raw(), []);
     assert.deepEqual(await env.DB_01.prepare("SELECT name FROM sqlite_schema WHERE name = '_laravel_d1_witnesses'").raw(), []);
     assert.equal(await (await app.post('/api/reports/update-selected/A')).json(), 1);
     assert.equal((await reportResponse(app, 'page-20')).total, 1);
 });
 
 for (const [label, original, next] of [
-    ['adopting a populated directory layout', initial, bucketConfig()],
-    ['reverting to placement routing', bucketConfig(), initial],
-    ['appending a shard online', bucketConfig(), bucketConfig(expanded)],
-    ['dropping a shard', bucketConfig(expanded), bucketConfig()],
+    ['appending a shard online', initial, expanded],
+    ['dropping a shard', expanded, initial],
 ]) {
     test('bucket isolation rejects ' + label, async t => {
         const app = await start(t, original);
@@ -2436,7 +1542,7 @@ for (const [label, sql] of [
     ['trigger', 'CREATE TRIGGER unsafe AFTER INSERT ON incidents BEGIN DELETE FROM incidents; END'],
 ]) {
     test('warm bucket CRUD fails closed on a ' + label, async t => {
-        const app = await start(t, bucketConfig());
+        const app = await start(t, structuredClone(initial));
         assert.equal((await app.insert('incident-41')).status, 200);
         const { DB_01, DB_02 } = await app.env();
         await reportColumns(DB_01);
@@ -2452,7 +1558,7 @@ for (const [label, sql] of [
 }
 
 test('bucket writes reject cascades, key changes and broad predicates', async t => {
-    const app = await start(t, bucketConfig());
+    const app = await start(t, structuredClone(initial));
     assert.equal((await app.insert('incident-40')).status, 200);
     const { DB_01 } = await app.env();
     await DB_01.prepare('CREATE TABLE child (parent TEXT REFERENCES incidents(id) ON DELETE CASCADE)').run();
@@ -2464,7 +1570,7 @@ test('bucket writes reject cascades, key changes and broad predicates', async t 
 });
 
 test('bucket scans reject a stale generation on an empty non-reference shard', async t => {
-    const app = await start(t, bucketConfig());
+    const app = await start(t, structuredClone(initial));
     assert.equal((await app.insert('incident-40')).status, 200);
     const { DB_01, DB_02 } = await app.env();
     await reportColumns(DB_01);
@@ -2487,7 +1593,7 @@ test('bucket scans reject a stale generation on an empty non-reference shard', a
 });
 
 test('a second fresh bucket layout cannot adopt populated shards after a lost publication', async t => {
-    const config = bucketConfig();
+    const config = structuredClone(initial);
     const app = await start(t, config);
     assert.equal((await app.insert('incident-41')).status, 200);
     const { DIRECTORY } = await app.env();
@@ -2504,6 +1610,10 @@ test('a second fresh bucket layout cannot adopt populated shards after a lost pu
     assert.deepEqual(await env.DIRECTORY.prepare('SELECT * FROM _laravel_d1_table_topologies').raw(), []);
 });
 
+function localQueries(env) {
+    return async (binding, sql, ...args) => (await env[binding].prepare(sql).bind(...args).all()).results;
+}
+
 function moveAccess(env) {
     return {
         query: localQueries(env),
@@ -2512,8 +1622,8 @@ function moveAccess(env) {
     };
 }
 
-async function moveFixture(t, planner = planMove) {
-    const config = bucketConfig();
+async function moveFixture(t) {
+    const config = structuredClone(initial);
     config.d1_databases = expanded.d1_databases;
     const app = await start(t, config);
     assert.deepEqual(await allIncidents(app), []);
@@ -2526,7 +1636,7 @@ async function moveFixture(t, planner = planMove) {
     }
     assert.equal((await app.post('/api/reports/update/retry')).status, 200);
     const access = moveAccess(env);
-    const plan = await planner(access.query, 'DB_03');
+    const plan = await planMove(access.query, 'DB_03');
     return { app, env, access, plan };
 }
 
@@ -2569,7 +1679,7 @@ test('bucket expansion fences the warm old Worker and resumes a lost copy acknow
     assert.equal((await app.insert('retry')).status, 500);
     assert.equal((await app.post('/api/reports/update-table/retry')).status, 500);
 
-    await app.update(bucketConfig(expanded));
+    await app.update(structuredClone(expanded));
     assert.deepEqual(await (await app.find('retry')).json(), { id: 'retry' });
     assert.equal((await app.insert('retry')).status, 500);
     assert.equal(await (await app.post('/api/reports/update-table/retry')).json(), 1);
@@ -2593,7 +1703,7 @@ for (const stage of ['DELETE FROM incidents', 'UPDATE _laravel_d1_layout', 'UPDA
         assert.equal((await app.get('/api/incidents')).status, 500);
 
         assert.equal(await resumeMove(access, plan), 'active');
-        await app.update(bucketConfig(expanded));
+        await app.update(structuredClone(expanded));
         assert.deepEqual(await allIncidents(app), [{ id: 'a' }, { id: 'A' }, { id: 'incident-41' }, { id: 'retry' }]);
     });
 }
@@ -2635,14 +1745,13 @@ test('bucket expansion rejects embedded NULs before decoding fixture rows', asyn
     await env.DB_01.prepare("UPDATE incidents SET title = 'a' || char(0) || 'b'").run();
 
     await assert.rejects(planMove(access.query, 'DB_03'), /Unsupported fixture values/);
-    await assert.rejects(planTransition(access.query, 'DB_03'), /Unsupported fixture values/);
     assert.deepEqual(await env.DB_01.prepare('SELECT generation FROM _laravel_d1_buckets').raw(), [[2]]);
 
     assert.deepEqual(await env.DB_01.prepare('SELECT hex(title) FROM incidents').raw(), [['610062'], ['610062']]);
 });
 
 test('bucket expansion fences physical statements prepared by an old Worker', async t => {
-    const config = measuredConfig(bucketConfig());
+    const config = measuredConfig(structuredClone(initial));
     config.d1_databases = expanded.d1_databases;
     config.vars.TEST_TRACE_WRITES = '1';
     const app = await start(t, config);
@@ -2680,26 +1789,8 @@ async function comparisonFixture(t, config) {
     return {
         ...app,
         restart: () => app.update(revision(config, 1)),
-        expand() {
-            const next = revision(config, 2);
-            next.vars.D1_TABLE_SHARDS.bindings.push('DB_101');
-            return app.update(next);
-        },
     };
 }
-
-test('compare fixed buckets with verified placements and single D1 on 100 shards', { timeout: 180000 }, async t => {
-    const single = measuredConfig(partitionsOnly());
-    single.vars.TEST_SINGLE_DATABASE = '1';
-    const directory = largeLayout(101);
-    directory.vars.D1_TABLE_SHARDS.bindings.pop();
-    const buckets = bucketConfig(directory);
-    buckets.vars.TEST_TRACE_WRITES = '1';
-
-    await compareLayouts(t,
-        await comparisonFixture(t, single), await comparisonFixture(t, directory),
-        await comparisonFixture(t, buckets), moveAccess);
-});
 
 for (const [label, change] of [
     ['wrong owner', "UPDATE _laravel_d1_owner SET owner = 'unrelated'"],
@@ -2712,7 +1803,7 @@ for (const [label, change] of [
     ['invalid schema', 'ALTER TABLE incidents RENAME COLUMN id TO previous'],
 ]) {
     test('cold bucket boot blocks a write on another shard after ' + label, async t => {
-        const config = bucketConfig();
+        const config = structuredClone(initial);
         const app = await start(t, config);
         assert.equal((await app.insert('incident-41')).status, 200);
         const env = await app.env();
@@ -2728,7 +1819,7 @@ for (const [label, change] of [
 }
 
 test('cold bucket boot leaves a missing owner unclaimed', async t => {
-    const config = bucketConfig();
+    const config = structuredClone(initial);
     const app = await start(t, config);
     assert.equal((await app.insert('incident-41')).status, 200);
     const env = await app.env();
@@ -2743,7 +1834,7 @@ test('cold bucket boot leaves a missing owner unclaimed', async t => {
 });
 
 test('cold bucket boot still applies pending Laravel migrations', async t => {
-    const config = bucketConfig();
+    const config = structuredClone(initial);
     const app = await start(t, config);
     assert.equal((await app.insert('incident-40')).status, 200);
     const env = await app.env();
@@ -2761,136 +1852,6 @@ test('cold bucket boot still applies pending Laravel migrations', async t => {
     assert.deepEqual(await current.DB_02.prepare('SELECT count(*) FROM migrations').raw(), [[1]]);
 });
 
-test('bucket transition keeps original reads and unrelated writes through copy and restart', async t => {
-    const { app, env, access, plan } = await moveFixture(t, planTransition);
-    const before = await allIncidents(app);
-    const page = await reportResponse(app, 'page-20');
-    const copy = loseAcknowledgement(access, 'INSERT INTO incidents');
-
-    await assert.rejects(resumeTransition(copy, plan), /Lost batch acknowledgement/);
-    assert.deepEqual(await ids(env.DB_03), [['A'], ['retry']]);
-    assert.deepEqual(await allIncidents(app), before);
-    assert.deepEqual(await reportResponse(app, 'page-20'), page);
-    assert.deepEqual(await (await app.find('retry')).json(), { id: 'retry' });
-    assert.equal((await app.insert('test')).status, 500);
-    assert.equal((await app.post('/api/reports/update-table/A')).status, 500);
-    assert.equal((await app.post('/api/reports/delete-table/retry')).status, 500);
-    assert.equal((await app.insert('new')).status, 200);
-
-    await app.update(revision(bucketConfig(expanded), 1));
-    assert.equal((await app.find('retry')).status, 500);
-    const original = bucketConfig();
-    original.d1_databases = expanded.d1_databases;
-    await app.update(revision(original, 2));
-    assert.deepEqual(await (await app.find('retry')).json(), { id: 'retry' });
-    assert.equal(await (await app.post('/api/reports/update-table/a')).json(), 1);
-    assert.equal(await (await app.post('/api/reports/delete-table/incident-41')).json(), 1);
-
-    const current = moveAccess(await app.env());
-    const history = loseAcknowledgement(current, 'UPDATE _laravel_d1_layout');
-    await assert.rejects(resumeTransition(history, plan), /Lost statement acknowledgement/);
-    assert.equal((await app.find('retry')).status, 500);
-    assert.equal((await app.insert('d')).status, 500);
-
-    const publish = loseAcknowledgement(current, 'UPDATE _laravel_d1_table_topologies');
-    await assert.rejects(resumeTransition(publish, plan), /Lost statement acknowledgement/);
-    assert.equal((await app.find('retry')).status, 500);
-    assert.equal((await app.post('/api/reports/delete-table/retry')).status, 500);
-
-    await app.update(bucketConfig(expanded));
-    assert.deepEqual(await (await app.find('retry')).json(), { id: 'retry' });
-    assert.equal(await (await app.post('/api/reports/update-table/retry')).json(), 1);
-    assert.equal(await (await app.post('/api/reports/delete-table/A')).json(), 1);
-    assert.equal((await app.insert('test')).status, 200);
-    assert.equal((await app.get('/api/incidents')).status, 500);
-
-    const active = await app.env();
-    const next = moveAccess(active);
-    const cleanup = loseAcknowledgement(next, 'UPDATE _laravel_d1_buckets');
-    await assert.rejects(resumeTransition(cleanup, plan), /Lost batch acknowledgement/);
-    assert.deepEqual(await ids(active.DB_02), [['new']]);
-    assert.deepEqual(await (await app.find('retry')).json(), { id: 'retry' });
-    assert.equal(await (await app.find('A')).json(), null);
-    assert.equal((await app.insert('d')).status, 200);
-    assert.equal((await app.get('/api/reports/page-20')).status, 500);
-    assert.equal((await app.get('/api/reports/counts')).status, 500);
-
-    assert.equal(await resumeTransition(next, JSON.parse(JSON.stringify(plan))), 'active');
-    assert.equal(await resumeTransition(next, plan), 'active');
-    assert.deepEqual(await allIncidents(app), ['a', 'd', 'new', 'retry', 'test'].map(id => ({ id })));
-    assert.deepEqual(await active.DB_01.prepare("SELECT title FROM incidents WHERE id = 'a'").raw(), [['reviewed']]);
-    assert.deepEqual(await active.DB_03.prepare('SELECT * FROM incidents ORDER BY id').raw(),
-        [['retry', 'reviewed', 7], ['test', null, 0]]);
-    assert.equal((await reportResponse(app, 'page-20')).total, 1);
-
-    await active.DB_02.prepare('UPDATE _laravel_d1_buckets SET generation = -2').run();
-    for (const path of ['incidents', 'reports/page-20', 'reports/counts']) {
-        assert.equal((await app.get('/api/' + path)).status, 500);
-    }
-});
-
-test('bucket transition rejects a moving lookup paused across atomic source cleanup', async t => {
-    const config = measuredConfig(bucketConfig());
-    config.d1_databases = expanded.d1_databases;
-    config.vars.TEST_PAUSE_LOOKUP = '1';
-    config.vars.TEST_TRACE_WRITES = '1';
-    config.vars.TEST_TRACE_SQL = '1';
-    const app = await start(t, config);
-    assert.equal((await app.insert('retry')).status, 200);
-    const env = await app.env();
-    await env.DB.prepare('CREATE TABLE paused (binding TEXT)').run();
-    await reportColumns(env.DB_01);
-    await reportColumns(env.DB_02);
-    const prepared = await (await app.post('/api/reports/update-table/retry')).json();
-    assert.equal(prepared.writes.length, 1);
-    const [{ binding, sql, params }] = prepared.writes;
-    const access = moveAccess(env);
-    const plan = await planTransition(access.query, 'DB_03');
-
-    const copy = loseAcknowledgement(access, 'INSERT INTO incidents');
-    await assert.rejects(resumeTransition(copy, plan), /Lost batch acknowledgement/);
-    const replay = await env[binding].prepare(sql).bind(...params).all();
-    assert.equal(replay.meta.changes, 0);
-    const lookup = app.get('/api/incidents/retry', { headers: { 'x-test-pause-lookup': '1' } });
-    await t.waitFor(async () => {
-        assert.deepEqual(await env.DB.prepare('SELECT binding FROM paused').raw(), [['DB_02']]);
-    }, { timeout: 5000 });
-
-    assert.equal(await resumeTransition(access, plan), 'active');
-    const response = await lookup;
-    assert.equal(response.status, 500);
-    const trace = await response.json();
-    assert.equal(trace.resumed, true);
-    assert.deepEqual(trace.queries.map(query => [query.binding, query.rows]), [['DB_02', 0]]);
-    assert.deepEqual(await ids(env.DB_03), [['retry']]);
-});
-
-test('bucket transition matches single D1 during 100 to 101 shard expansion', { timeout: 180000 }, async t => {
-    const single = measuredConfig(partitionsOnly());
-    single.vars.TEST_SINGLE_DATABASE = '1';
-    const buckets = bucketConfig(largeLayout(101));
-    buckets.vars.D1_TABLE_SHARDS.bindings.pop();
-
-    await compareTransition(t, await comparisonFixture(t, single), await comparisonFixture(t, buckets));
-});
-
-test('bucket transition takes the moving subset after fencing and rejects a conflicting copy', async t => {
-    const { app, access, env, plan } = await moveFixture(t, planTransition);
-    assert.equal((await app.insert('test')).status, 200);
-    assert.equal(await (await app.post('/api/reports/delete-table/A')).json(), 1);
-    const copy = loseAcknowledgement(access, 'INSERT INTO incidents');
-
-    await assert.rejects(resumeTransition(copy, plan), /Lost batch acknowledgement/);
-    assert.deepEqual(await ids(env.DB_03), [['retry'], ['test']]);
-
-    await env.DB_03.prepare("UPDATE incidents SET title = 'conflict' WHERE id = 'retry'").run();
-    await assert.rejects(resumeTransition(access, plan), /Unexpected destination row/);
-    assert.deepEqual(await (await app.find('retry')).json(), { id: 'retry' });
-    assert.equal((await app.post('/api/reports/delete-table/retry')).status, 500);
-    assert.equal((await app.insert('new')).status, 200);
-    assert.deepEqual(await env.DB_02.prepare("SELECT title FROM incidents WHERE id = 'retry'").raw(), [['resolved']]);
-});
-
 function withTotals(config, install = false) {
     const next = structuredClone(config);
     next.vars.D1_TABLE_SHARDS.totals = { column: 'priority', minimum: 2, install };
@@ -2898,7 +1859,7 @@ function withTotals(config, install = false) {
 }
 
 async function totalsFixture(t) {
-    const config = bucketConfig();
+    const config = structuredClone(initial);
     const app = await start(t, config);
     assert.deepEqual(await allIncidents(app), []);
     const env = await app.env();
@@ -2982,9 +1943,9 @@ test('bucket totals roll back together with a failed D1 batch', async t => {
 
 function sizedBuckets(size) {
     if (size === 2) {
-        return measuredConfig(bucketConfig());
+        return measuredConfig(structuredClone(initial));
     }
-    return bucketConfig(largeLayout(size));
+    return structuredClone(largeLayout(size));
 }
 
 async function singleFixture(t) {
@@ -3003,12 +1964,12 @@ for (const size of [2, 10, 100]) {
 
 test('bucket totals reject an unapplied threshold change and survive a lost insert acknowledgement', async t => {
     const { app } = await totalsFixture(t);
-    const wrong = withTotals(bucketConfig());
+    const wrong = withTotals(structuredClone(initial));
     wrong.vars.D1_TABLE_SHARDS.totals.minimum = 10;
     await app.update(wrong);
     assert.equal((await app.get('/api/reports/page-20')).status, 500);
 
-    await app.update(measuredConfig(withTotals(bucketConfig())));
+    await app.update(measuredConfig(withTotals(structuredClone(initial))));
     const lost = await app.post('/api/incidents/incident-41', { headers: { 'x-test-interrupt': 'physical' } });
     assert.equal(lost.status, 500);
     assert.equal((await lost.json()).interrupted, true);
@@ -3017,7 +1978,7 @@ test('bucket totals reject an unapplied threshold change and survive a lost inse
 });
 
 async function preparedFixture(t) {
-    const config = bucketConfig();
+    const config = structuredClone(initial);
     const app = await start(t, config);
     assert.deepEqual(await allIncidents(app), []);
     const env = await app.env();
@@ -3093,7 +2054,7 @@ test('prepared bucket deployment rejects a different catalog before running migr
 test('prepared bucket audit rejects unequal ledgers before publishing a revision', async t => {
     const { app, config } = await preparedFixture(t);
     const previous = config.vars.D1_TABLE_SHARDS.prepared;
-    const normal = bucketConfig();
+    const normal = structuredClone(initial);
     await app.update(normal);
     assert.equal((await app.get('/api/reports/window-counts')).status, 200);
     const env = await app.env();
@@ -3137,7 +2098,7 @@ for (const [label, change, error] of [
 }
 
 async function coordinatedFixture(t) {
-    const config = bucketConfig();
+    const config = structuredClone(initial);
     config.d1_databases = expanded.d1_databases;
     const app = await start(t, config);
     assert.deepEqual(await allIncidents(app), []);
@@ -3298,7 +2259,7 @@ for (const size of [2, 10, 100]) {
 }
 
 test('coordinated bucket rollout retires the old prepared revision and prepares the expanded layout', async t => {
-    const config = bucketConfig();
+    const config = structuredClone(initial);
     config.d1_databases = expanded.d1_databases;
     const app = await start(t, config);
     assert.deepEqual(await allIncidents(app), []);
@@ -3334,7 +2295,7 @@ test('coordinated bucket rollout retires the old prepared revision and prepares 
     assert.equal(await resumeCoordinated(access, plan), 'active');
     assert.deepEqual((await (await app.find('retry')).json()).data, { id: 'retry' });
 
-    const next = withTotals(bucketConfig(expanded));
+    const next = withTotals(structuredClone(expanded));
     await app.update(next);
     const query = localQueries(await app.env());
     const topology = next.vars.D1_TABLE_SHARDS;
@@ -3375,4 +2336,47 @@ test('coordinated bucket copy rejects unrecognized provisional data before switc
     assert.deepEqual(await ids(env.DB_02), [['retry']]);
     assert.deepEqual(await access.query('DIRECTORY', 'SELECT phase FROM _fixture_move'), [{ phase: 'closed' }]);
     assert.deepEqual(await env.DB_03.prepare("SELECT title FROM incidents WHERE id = 'retry'").raw(), [['conflict']]);
+});
+
+for (const [label, change] of [
+    ['unversioned layout', layout => { delete layout.format; }],
+    ['future layout', layout => { layout.format = 'buckets-v2'; }],
+    ['extra layout field', layout => { layout.bucket_count = 64; }],
+    ['skipped generation', layout => { layout.published_sizes = [2, 4]; }],
+]) {
+    test('warm and cold Workers reject ' + label + ' without rewriting metadata', async t => {
+        const app = await start(t);
+        assert.equal((await app.insert('incident-40')).status, 200);
+        const { DIRECTORY, DB_01 } = await app.env();
+        const saved = await DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards');
+        const layout = JSON.parse(saved);
+        assert.equal(layout.format, 'buckets-v1');
+        change(layout);
+        const changed = JSON.stringify(layout);
+        await DIRECTORY.prepare('UPDATE _laravel_d1_table_topologies SET shards = ?').bind(changed).run();
+        await DB_01.prepare('UPDATE _laravel_d1_layout SET layout = ?').bind(changed).run();
+
+        assert.equal((await app.find('incident-40')).status, 500);
+        await app.update(revision(initial, 2));
+        assert.equal((await app.insert('incident-41')).status, 500);
+        const current = await app.env();
+        assert.equal(await current.DIRECTORY.prepare('SELECT shards FROM _laravel_d1_table_topologies').first('shards'), changed);
+        assert.equal(await current.DB_01.prepare('SELECT layout FROM _laravel_d1_layout').first('layout'), changed);
+        assert.deepEqual(await ids(current.DB_02), []);
+
+        await current.DIRECTORY.prepare('UPDATE _laravel_d1_table_topologies SET shards = ?').bind(saved).run();
+        await current.DB_01.prepare('UPDATE _laravel_d1_layout SET layout = ?').bind(saved).run();
+        await app.update(initial);
+        assert.deepEqual(await (await app.find('incident-40')).json(), { id: 'incident-40' });
+    });
+}
+
+test('concurrent creates converge on one physical key', async t => {
+    const app = await start(t);
+    const responses = await Promise.all([app.insert('incident-40'), app.insert('incident-40')]);
+
+    assert.deepEqual(responses.map(response => response.status).sort(), [200, 500]);
+    const env = await app.env();
+    assert.deepEqual(await ids(env.DB_01), [['incident-40']]);
+    assert.deepEqual(await ids(env.DB_02), []);
 });

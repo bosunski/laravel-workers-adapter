@@ -124,6 +124,7 @@ async function preparePlan(query, destination, snapshot, totals) {
     const first = layout.shards[0].binding;
     assert.equal(await history(query, first), shards);
     assert.ok(base >= 2 && base < buckets);
+    assert.equal(layout.format, 'buckets-v1');
     assert.equal(layout.initial_shards, base);
     assert.deepEqual(layout.published_sizes, [base]);
     assert.deepEqual(await query(destination, tables), [], 'Destination must be empty');
@@ -145,11 +146,6 @@ async function preparePlan(query, destination, snapshot, totals) {
     return plan;
 }
 
-export function planTransition(query, destination) {
-    return preparePlan(query, destination);
-}
-
-// Offline only. Keep the complete snapshot with all writers drained.
 export async function planMove(query, destination) {
     const sources = [];
     const plan = await preparePlan(query, destination, sources);
@@ -358,13 +354,6 @@ async function retireSource({ query, batch }, marker, index, base) {
     // The local generation and obsolete copies change atomically. An old
     // lookup that misses a removed row must also fail its generation check.
     await batch(marker.binding, statements);
-}
-
-// During copy the original layout serves reads and non-moving writes.
-// Once published, never replay a snapshot over new authoritative writes.
-export async function resumeTransition(access, plan) {
-    assert.ok(!plan.prefill, 'Coordinated moves must drain admissions first');
-    return finishTransition(access, plan);
 }
 
 async function finishTransition(access, plan) {

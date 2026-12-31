@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use worker::{D1Database, Error};
 
-use super::{Routing, SqliteCell, Topology, identifier};
+use super::{SqliteCell, Topology, identifier};
 
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -24,8 +24,7 @@ const TABLE: &str = "CREATE TABLE _laravel_d1_totals (
 
 impl Totals {
     pub(super) fn valid(&self, topology: &Topology) -> bool {
-        topology.routing == Routing::BucketsV1
-            && identifier(&self.column)
+        identifier(&self.column)
             && !self.column.eq_ignore_ascii_case(&topology.key)
             && [&self.column, &topology.table, &topology.key]
                 .iter()

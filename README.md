@@ -193,7 +193,7 @@ The starter uses cookie sessions on Workers. For database sessions, include
 Laravel’s sessions table in the catalog and add `.database_sessions("d1")`
 after `.d1("d1", "DB")?` in a [custom entry](#customize-the-worker-entry).
 
-#### Logical D1 tables (experimental)
+#### Logical D1 tables
 
 The starter can map one named Laravel connection to a table spread across
 multiple D1 databases. Give the model and its migration the same connection
@@ -201,6 +201,7 @@ name. Configure `D1_TABLE_SHARDS` as an object in Wrangler's `vars`, for example
 
 ```json
 {
+    "routing": "buckets-v1",
     "connection": "post_store",
     "table": "posts",
     "key": "id",
@@ -210,9 +211,9 @@ name. Configure `D1_TABLE_SHARDS` as an object in Wrangler's `vars`, for example
 ```
 
 Keep the primary `DB` binding. Use a dedicated directory and at least two
-separate data databases. Append new bindings in order and retain the original
-databases. Expansion leaves existing rows in place. Use identical table
-definitions, a single binary text primary key and no triggers.
+fresh data databases. Use identical table definitions, a single binary text
+primary key and no application triggers. Each migration must target the named
+connection. Keep the published binding list in its exact order.
 
 ```rust
 let page = Post::query()
@@ -250,77 +251,53 @@ let page = Post::query()
   After external writes or restores, use an unfiltered full read to check
   all IDs on a static table that fits in memory. A cursor walk can miss
   equal keys on opposite sides of a page boundary.
-- Insert one explicit text ID at a time. Unverified layouts check every
-  published shard. After offline verification, a warm insert uses a fixed
-  number of D1 calls to check publication, reserve the placement, confirm
-  its independent witness and write on one shard. Concurrent inserts use
-  the same placement and the local primary key rejects conflicts.
-  Updates and deletes require one
-  exact key equality and check all shards before writing once. Updates accept
-  bound non-key assignments and abort on conflicts. Deletes retain existing
-  placements for reuse. Mutating inbound foreign-key actions for the requested
-  operation are rejected. Secondary uniqueness and foreign keys are local to
-  each database.
+- Use one explicit text ID per insert or exact key equality for an update
+  or delete. Updates accept bound non-key assignments. Mutating inbound
+  foreign-key actions for that operation are rejected. Secondary uniqueness
+  and foreign keys are local to each database.
 
 There is no cross-shard transaction or snapshot. Separate statements can
 observe different data, including the count and page reads in `paginate()`.
-Keep schema changes separate from writes. Scans and writes require
-the complete published layout, even when a point lookup can still succeed.
 
-#### Verifying logical D1 placements
+**Storage format.** The directory and first shard both record `buckets-v1`,
+the original shard count, each published size and the ordered identities.
+The adapter hashes the exact UTF-8 bytes of each ID with 32-bit FNV-1a,
+modulo 16,384. Initial owners get buckets round-robin in ascending order.
+For each appended database, divide the bucket count evenly, giving one
+extra to each of the first remainder shards. Each donor keeps its prefix
+up to that quota. The new shard receives the suffixes in donor order.
+Only its share moves. Never expand by editing the binding list.
 
-Use [the placement maintenance guide](scripts/d1/README.md) to check existing
-rows, backfill the directory and establish an independent copy of each
-placement on the first shard. This offline operation requires a complete
-published layout and drained writers. It works with the same model APIs.
-Verified keys are limited to 128 KiB of UTF-8. Recover before resuming
-traffic after expansion, restores, schema changes or writes outside the
-adapter. Cold initialization still visits each configured shard.
+Point operations verify the publication and physical generation. Each
+write checks the generation in its SQL statement. A lost acknowledgement
+can mean the write succeeded. Read back the ID before retrying. Use only
+adapter writes. Stop traffic after any restore until ownership and contents
+have been independently checked. Generation checks cannot detect lost rows
+within the same generation.
 
-#### Fixed virtual buckets (prototype)
+The earlier experimental per-record and unversioned formats cannot be
+adopted by changing configuration. Keep those deployments on their original
+code until exported and verified on fresh databases. The separate
+`ShardedD1` partition API and ordinary `DB` connection are unchanged.
 
-For a **new** logical table on fresh databases, add `"routing": "buckets-v1"`
-to `D1_TABLE_SHARDS`. Keep the same models, migrations and queries. The
-default remains directory routing. Each mode has a separate owner token and
-layout. Changing the option cannot migrate existing data.
+**Transactional counts.** After the integer column exists, drain traffic,
+add `"totals": {"column":"priority","minimum":2,"install":true}` to
+`D1_TABLE_SHARDS` and boot the ordinary Worker once. Remove `install`
+before serving. Each database creates the counter, three triggers and
+initial totals in a single batch. Retry incomplete installation with the
+same settings. All-row counts and the exact bound predicate `priority >= 2`
+read the counters. Other filters still scan. Direct writes, trigger changes
+and threshold changes require a separate offline audit and rebuild.
 
-The adapter hashes the exact UTF-8 bytes of the ID with 32-bit FNV-1a,
-takes the remainder modulo 16,384, then distributes those buckets round-robin.
-The initial shard count encodes the whole map. Each shard stores one generation
-for all its buckets. A warm insert checks the directory and first shard, then
-writes to the owner with a generation predicate in the statement. There are
-no per-ID reservations. A retry after a lost response can hit the primary
-key. Read back the ID before deciding how to proceed.
+**Prepared startup.** Ordinary boot applies migrations and checks all
+bindings. A prepared manifest pins the audited schema, migration ledger,
+revision and owner. Boot checks the compiled migration names and reference
+shard without running migrations. Other shards are checked as queries reach
+them. Re-audit offline after any code, dependency, schema, binding or ledger
+change. Migration names cannot detect edits to an existing migration.
 
-Use only adapter writes and the exact published binding list. Cold starts
-still visit every shard, and global queries still fan out. The directory
-and first shard remain shared read dependencies. Online expansion and
-placement maintenance are unsupported in this mode. Stop traffic after
-any restore or external write until physical ownership and contents have
-been independently checked. The generation cannot detect lost rows or a
-restore within the same generation.
-
-The [local fixture](tests/fixtures/worker-d1/buckets.mjs) exercises one
-offline expansion. With all traffic drained, one operator snapshots the
-three-column test table, fences every shard and moves the final
-`floor(16384 / new_shard_count)` buckets to the appended database. The
-operator compares the copy with the snapshot before deleting originals,
-checks every remaining row, publishes the layout and opens the first
-shard last. Interrupted runs require the same trusted plan. After activation,
-the old generation stays fenced. Reversing a move would require a new copy.
-
-This experiment assumes stable bindings, a trusted fixture schema and
-exclusive access throughout. It scans every row and holds the entire
-snapshot in the local process. Text with embedded NULs, unsafe integer
-priorities, additional tables and triggers are outside the fixture scope.
-There is no remote migration command or HTTP maintenance route.
-
-A separate local experiment enables `d1-bucket-move-fixture` to keep reads
-and unrelated writes available during the copy. Leave this feature off in
-applications. Publication can still interrupt every request, and global
-scans must wait for cleanup.
-See the [100-shard workerd comparison](tests/fixtures/worker-d1/COMPARISON.md)
-for reproducible call counts, storage measurements and expansion costs.
+See the [local workerd measurements](tests/fixtures/worker-d1/COMPARISON.md)
+for request costs and limits of the coordinated cutover tests.
 
 ### Durable Objects with HTTP and RPC
 
