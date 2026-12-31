@@ -141,15 +141,9 @@ async function preparePlan(query, destination, snapshot, totals) {
     for (const [index, marker] of layout.shards.entries()) {
         assert.equal(await checkShard(query, marker, plan), base);
         const rows = await sourceRows(query, marker, index, base);
-        snapshot?.push(rows);
+        snapshot.push(rows);
     }
     return plan;
-}
-
-export async function planMove(query, destination) {
-    const sources = [];
-    const plan = await preparePlan(query, destination, sources);
-    return { ...plan, sources };
 }
 
 async function provision(batch, marker, plan) {
@@ -193,32 +187,6 @@ async function copyRemaining(query, batch, destination, moving, copied) {
     assert.deepEqual(byId(await records(query, destination)), moving, 'Incomplete bucket copy');
 }
 
-async function transfer(query, batch, plan, layout, destination, moving) {
-    const copied = await verifiedCopy(query, destination, moving);
-
-    // Only resume a deletion if the exact row already exists at the target.
-    for (const [index, { binding }] of layout.shards.entries()) {
-        const original = byId(plan.sources[index]);
-        for (const row of await records(query, binding)) {
-            assert.deepEqual(row, original.get(row.id), 'Source changed after snapshot');
-            original.delete(row.id);
-        }
-        for (const [id, row] of original) {
-            assert.deepEqual(copied.get(id), row, 'Missing source and copy');
-        }
-    }
-
-    await copyRemaining(query, batch, destination, moving, copied);
-
-    for (const [index, { binding }] of layout.shards.entries()) {
-        const ids = plan.sources[index].filter(row => moving.has(row.id)).map(row => row.id);
-        for (let start = 0; start < ids.length; start += 90) {
-            const keys = ids.slice(start, start + 90);
-            await query(binding, 'DELETE FROM incidents WHERE id IN (' + keys.map(() => '?').join(',') + ')', ...keys);
-        }
-    }
-}
-
 async function publish(query, first, plan) {
     await query(first, 'UPDATE _laravel_d1_layout SET layout = ?, shard_count = ? WHERE layout = ?',
         plan.expanded, plan.base + 1, plan.original);
@@ -226,69 +194,6 @@ async function publish(query, first, plan) {
     await query('DIRECTORY', 'UPDATE _laravel_d1_table_topologies SET shards = ? WHERE connection = ? AND shards = ?',
         plan.expanded, namespace, plan.original);
     assert.deepEqual(await publication(query), { shards: plan.expanded, owner: plan.owner });
-}
-
-export async function resumeMove({ query, batch }, plan) {
-    const layout = JSON.parse(plan.original);
-    const next = JSON.parse(plan.expanded);
-    const appended = next.shards.at(-1);
-    const first = layout.shards[0].binding;
-    const generation = plan.base + 1;
-    const { shards, owner } = await publication(query);
-    assert.equal(owner, plan.owner);
-    assert.ok(shards === plan.original || shards === plan.expanded, 'Publication changed');
-    const recorded = await history(query, first);
-    assert.ok(recorded === plan.expanded || (shards === plan.original && recorded === plan.original));
-
-    const published = shards === plan.expanded;
-    const generations = [];
-    for (const marker of layout.shards) {
-        const current = await checkShard(query, marker, plan);
-        assert.ok(current === 0 || current === (published ? generation : plan.base));
-        generations.push(current);
-    }
-    if (published && generations[0] === generation) {
-        assert.ok(generations.every(value => value === generation));
-        assert.equal(await checkShard(query, appended, plan), generation);
-        return 'active';
-    }
-
-    const cutoff = buckets - Math.floor(buckets / generation);
-    const moving = byId(plan.sources.flat().filter(row => bucket(row.id) >= cutoff));
-    if (!published) {
-        // Close the reference gate first. Each subsequent local fence also
-        // stops requests which passed the reference gate before it closed.
-        for (const { binding } of layout.shards) {
-            const fenced = await query(binding, `UPDATE _laravel_d1_buckets SET generation = 0
-                WHERE generation IN (0, ?) RETURNING generation`, plan.base);
-            assert.deepEqual(fenced, [{ generation: 0 }]);
-        }
-        if ((await query(appended.binding, tables)).length === 0) {
-            await provision(batch, appended, plan);
-        }
-        assert.equal(await checkShard(query, appended, plan), 0);
-        await transfer(query, batch, plan, layout, appended.binding, moving);
-    }
-
-    for (const [index, { binding }] of layout.shards.entries()) {
-        const expected = plan.sources[index].filter(row => !moving.has(row.id));
-        assert.deepEqual(await records(query, binding), expected, 'Unexpected source contents');
-    }
-    assert.deepEqual(byId(await records(query, appended.binding)), moving);
-    const target = await checkShard(query, appended, plan);
-    assert.ok(target === 0 || (published && target === generation));
-
-    if (!published) {
-        await publish(query, first, plan);
-    }
-
-    // The first shard opens last. Never re-fence a completed generation.
-    for (const { binding } of next.shards.toReversed()) {
-        const opened = await query(binding, `UPDATE _laravel_d1_buckets SET generation = ?1
-            WHERE generation IN (0, ?1) RETURNING generation`, generation);
-        assert.deepEqual(opened, [{ generation }]);
-    }
-    return 'active';
 }
 
 // The moving subset is immutable only after the last source is fenced.

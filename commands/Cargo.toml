@@ -14,3 +14,5 @@ laravel-workers-build = { path = "../build-support", features = ["entrypoint-bui
 serde = { version = "1", features = ["derive"] }
 serde_json_lenient = "0.2"
 toml_edit = "0.25"
+migration_catalog = { package = "laravel-rust-database", git = "https://github.com/bosunski/rust-framework.git", rev = "015c6f37791643b10de469739e74047f35427df2", default-features = false, features = ["database-sqlite"] }
+tempfile = "3"

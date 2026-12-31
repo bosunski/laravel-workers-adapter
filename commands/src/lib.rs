@@ -1,4 +1,5 @@
 mod build;
+mod d1;
 mod manifest;
 mod starter;
 
@@ -207,7 +208,12 @@ async fn setup(
         Err(error) => return Err(error.into()),
     };
     let original_ignore = ignore.len();
-    for pattern in ["/.dev.vars", "/.wrangler/", "/target/"] {
+    for pattern in [
+        "/.dev.vars",
+        "/.wrangler/",
+        "/wrangler.local.jsonc",
+        "/target/",
+    ] {
         if !ignore
             .lines()
             .any(|line| line.trim_end_matches('/') == pattern.trim_end_matches('/'))
@@ -290,6 +296,11 @@ async fn dev(#[arg(long, default_value_t = 8787)] port: u16) -> Result<u8> {
     if !workers.join("wrangler.jsonc").is_file() {
         return Err(Error::msg("Run laravel workers:setup first."));
     }
+    let config = if workers.join("wrangler.local.jsonc").is_file() {
+        "wrangler.local.jsonc"
+    } else {
+        "wrangler.jsonc"
+    };
     let secrets = workers.join(".dev.vars");
     if !secrets.exists() {
         let mut options = OpenOptions::new();
@@ -314,7 +325,7 @@ async fn dev(#[arg(long, default_value_t = 8787)] port: u16) -> Result<u8> {
             "dev",
             "--local",
             "--config",
-            "wrangler.jsonc",
+            config,
             "--port",
         ])
         .arg(port.to_string())

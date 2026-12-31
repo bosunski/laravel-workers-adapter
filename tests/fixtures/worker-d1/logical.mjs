@@ -3,9 +3,10 @@ import { readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import {
-    enableCoordinated, planCoordinated, planMove, prepareDeployment, resumeCoordinated,
-    resumeMove, retireCoordinated, retirePrepared,
+    enableCoordinated, planCoordinated, prepareDeployment, resumeCoordinated,
+    retireCoordinated, retirePrepared,
 } from './buckets.mjs';
+import { append, audit, expandLayout } from '../../../commands/src/d1/operator.mjs';
 import { compareCoordinated, comparePrepared, compareTotals } from './comparison.mjs';
 
 const { createTestHarness } = createRequire(realpathSync(process.argv[2]))('wrangler');
@@ -1622,6 +1623,27 @@ function moveAccess(env) {
     };
 }
 
+// The original two-shard fixture predates the native command. Keep its
+// first expansion as an independent compatibility vector.
+async function planMove(query, destination) {
+    const ledger = await query('DB_01', 'SELECT migration FROM migrations ORDER BY migration');
+    const input = {
+        topology: initial.vars.D1_TABLE_SHARDS,
+        names: ledger.map(row => row.migration),
+    };
+    const owners = Array.from({ length: 16384 }, (_, bucket) => bucket % 2);
+    const next = owners.map((index, bucket) => bucket >= 10923 ? 2 : index);
+    const plan = await audit(query, input, () => ({ owners, next }));
+    append(plan, destination);
+    return { ...plan, input, phase: 'provision' };
+}
+
+async function resumeMove({ query }, plan) {
+    await expandLayout(query, plan.input, plan, phase => {
+        plan.phase = phase;
+    });
+}
+
 async function moveFixture(t) {
     const config = structuredClone(initial);
     config.d1_databases = expanded.d1_databases;
@@ -1661,16 +1683,17 @@ function loseAcknowledgement(access, stage) {
 
 test('bucket expansion fences the warm old Worker and resumes a lost copy acknowledgement', async t => {
     const { app, env, access, plan } = await moveFixture(t);
-    const interrupted = loseAcknowledgement(access, 'INSERT INTO incidents');
+    const interrupted = loseAcknowledgement(access, 'INSERT OR ABORT INTO `incidents`');
 
-    await assert.rejects(resumeMove(interrupted, plan), /Lost batch acknowledgement/);
-    assert.deepEqual(await ids(env.DB_03), [['A'], ['retry']]);
+    await assert.rejects(resumeMove(interrupted, plan), /Lost statement acknowledgement/);
+    assert.deepEqual(await ids(env.DB_03), [['A']]);
     assert.deepEqual(await ids(env.DB_02), [['incident-41'], ['retry']]);
     assert.equal((await app.get('/api/incidents')).status, 500);
     assert.equal((await app.get('/api/reports/page-20')).status, 500);
     assert.equal((await app.post('/api/reports/delete-table/retry')).status, 500);
 
-    assert.equal(await resumeMove(access, JSON.parse(JSON.stringify(plan))), 'active');
+    const resumed = JSON.parse(JSON.stringify(plan));
+    await resumeMove(access, resumed);
     assert.deepEqual(await ids(env.DB_01), [['a']]);
     assert.deepEqual(await ids(env.DB_02), [['incident-41']]);
     assert.deepEqual(await env.DB_03.prepare('SELECT * FROM incidents ORDER BY id').raw(),
@@ -1687,22 +1710,20 @@ test('bucket expansion fences the warm old Worker and resumes a lost copy acknow
     assert.equal((await app.insert('A')).status, 200);
     assert.equal((await reportResponse(app, 'page-20')).total, 1);
     const current = await app.env();
-    assert.equal(await resumeMove(moveAccess(current), plan), 'active');
+    await resumeMove(moveAccess(current), resumed);
     assert.deepEqual(await current.DB_03.prepare('SELECT * FROM incidents ORDER BY id').raw(),
         [['A', null, 0], ['retry', 'reviewed', 7]]);
     assert.deepEqual(await ids(current.DB_01), [['a']]);
 });
 
-for (const stage of ['DELETE FROM incidents', 'UPDATE _laravel_d1_layout', 'UPDATE _laravel_d1_table_topologies',
-    'UPDATE _laravel_d1_buckets SET generation = ?']) {
+for (const stage of ['CREATE TABLE _laravel_d1_owner', 'INSERT INTO migrations', 'DELETE FROM `incidents`',
+    'UPDATE _laravel_d1_layout', 'UPDATE _laravel_d1_table_topologies', 'UPDATE _laravel_d1_buckets SET generation = ?']) {
     test('bucket expansion resumes after ' + stage, async t => {
         const { app, access, plan } = await moveFixture(t);
         const interrupted = loseAcknowledgement(access, stage);
 
         await assert.rejects(resumeMove(interrupted, plan), /Lost statement acknowledgement/);
-        assert.equal((await app.get('/api/incidents')).status, 500);
-
-        assert.equal(await resumeMove(access, plan), 'active');
+        await resumeMove(access, plan);
         await app.update(structuredClone(expanded));
         assert.deepEqual(await allIncidents(app), [{ id: 'a' }, { id: 'A' }, { id: 'incident-41' }, { id: 'retry' }]);
     });
@@ -1710,19 +1731,11 @@ for (const stage of ['DELETE FROM incidents', 'UPDATE _laravel_d1_layout', 'UPDA
 
 test('bucket expansion refuses a mismatched copy before removing originals', async t => {
     const { app, env, access, plan } = await moveFixture(t);
-    const corrupted = {
-        ...access,
-        async batch(binding, statements) {
-            const result = await access.batch(binding, statements);
-            if (statements[0][0].startsWith('INSERT INTO incidents')) {
-                await access.query(binding, "UPDATE incidents SET title = 'wrong' WHERE id = 'retry'");
-            }
-            return result;
-        },
-    };
+    const lost = loseAcknowledgement(access, 'INSERT OR ABORT INTO `incidents`');
+    await assert.rejects(resumeMove(lost, plan), /Lost statement acknowledgement/);
+    await access.query('DB_03', "UPDATE incidents SET title = 'wrong' WHERE id = 'A'");
 
-    await assert.rejects(resumeMove(corrupted, plan), /Incomplete bucket copy/);
-    await assert.rejects(resumeMove(access, plan), /Unexpected destination row/);
+    await assert.rejects(resumeMove(access, plan), /conflicting destination copy/);
     assert.equal((await app.insert('unrelated')).status, 500);
     assert.deepEqual(await ids(env.DB_01), [['A'], ['a']]);
     assert.deepEqual(await env.DB_02.prepare("SELECT * FROM incidents WHERE id = 'retry'").raw(),
@@ -1734,21 +1747,50 @@ test('bucket expansion rejects inbound cascades before fencing or deleting', asy
     await env.DB_02.prepare('CREATE TABLE child (parent TEXT REFERENCES incidents(id) ON DELETE CASCADE)').run();
     await env.DB_02.prepare("INSERT INTO child VALUES ('retry')").run();
 
-    await assert.rejects(resumeMove(access, plan), /Unexpected fixture schema/);
+    await assert.rejects(resumeMove(access, plan), /dedicated D1 shard/);
 
     assert.deepEqual(await env.DB_02.prepare('SELECT * FROM child').raw(), [['retry']]);
     assert.deepEqual(await env.DB_01.prepare('SELECT generation FROM _laravel_d1_buckets').raw(), [[2]]);
 });
 
-test('bucket expansion rejects embedded NULs before decoding fixture rows', async t => {
+test('bucket expansion preserves embedded NULs and 64-bit integers', async t => {
     const { env, access } = await moveFixture(t);
-    await env.DB_01.prepare("UPDATE incidents SET title = 'a' || char(0) || 'b'").run();
+    await env.DB_01.prepare("UPDATE incidents SET title = 'a' || char(0) || 'b', priority = 9223372036854775807").run();
+    const plan = await planMove(access.query, 'DB_03');
 
-    await assert.rejects(planMove(access.query, 'DB_03'), /Unsupported fixture values/);
-    assert.deepEqual(await env.DB_01.prepare('SELECT generation FROM _laravel_d1_buckets').raw(), [[2]]);
+    await resumeMove(access, plan);
 
-    assert.deepEqual(await env.DB_01.prepare('SELECT hex(title) FROM incidents').raw(), [['610062'], ['610062']]);
+    assert.deepEqual(await env.DB_03.prepare("SELECT hex(title), CAST(priority AS TEXT) FROM incidents WHERE id = 'A'").raw(),
+        [['610062', '9223372036854775807']]);
 });
+
+test('resumed cleanup cannot remove a modified source row', async t => {
+    const { env, access, plan } = await moveFixture(t);
+    const lost = loseAcknowledgement(access, 'DELETE FROM `incidents`');
+    await assert.rejects(resumeMove(lost, plan), /Lost statement acknowledgement/);
+    await access.query('DB_02', "UPDATE incidents SET title = 'edited' WHERE id = 'retry'");
+
+    await assert.rejects(resumeMove(access, plan), /Source differs/);
+    assert.deepEqual(await env.DB_02.prepare("SELECT title FROM incidents WHERE id = 'retry'").raw(), [['edited']]);
+    assert.deepEqual(await env.DB_01.prepare('SELECT generation FROM _laravel_d1_buckets').raw(), [[0]]);
+});
+
+for (const [label, binding, sql, failure] of [
+    ['lost destination', 'DB_03', "DELETE FROM incidents WHERE id = 'A'", /conflicting destination copy/],
+    ['lost retained row', 'DB_02', "DELETE FROM incidents WHERE id = 'incident-41'", /Source changed/],
+    ['obsolete source row', 'DB_01', "INSERT INTO incidents (id) VALUES ('A')", /obsolete source/],
+]) {
+    test('resuming a published but fenced layout rejects a ' + label, async t => {
+        const { app, env, access, plan } = await moveFixture(t);
+        const lost = loseAcknowledgement(access, 'UPDATE _laravel_d1_table_topologies');
+        await assert.rejects(resumeMove(lost, plan), /Lost statement acknowledgement/);
+        await access.query(binding, sql);
+
+        await assert.rejects(resumeMove(access, plan), failure);
+        assert.equal((await app.find('retry')).status, 500);
+        assert.deepEqual(await env.DB_01.prepare('SELECT generation FROM _laravel_d1_buckets').raw(), [[0]]);
+    });
+}
 
 test('bucket expansion fences physical statements prepared by an old Worker', async t => {
     const config = measuredConfig(structuredClone(initial));
