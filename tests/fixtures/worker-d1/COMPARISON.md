@@ -36,7 +36,7 @@ request, so these numbers include that overhead.
 | Operation | Single | Verified | Buckets |
 | --- | ---: | ---: | ---: |
 | Fresh setup and empty full read | 6 | 1,225 | 1,527 |
-| First create after restart | 4 | 727 | 824 |
+| First create after restart | 4 | 727 | 524 |
 | Warm create or duplicate attempt | 4 | 13 | 10 |
 | Find existing ID | 4 | 9 | 11 |
 | Find missing ID | 4 | 11 | 11 |
@@ -83,7 +83,7 @@ metadata adds a table per shard even on an empty layout.
 | Local step | Verified | Buckets |
 | --- | ---: | ---: |
 | Initial preflight and verification | 205 + 1,089 | No audit |
-| Boot 101 bindings with no model query | 724 | 823 |
+| Boot 101 bindings with no model query | 724 | 520 |
 | Offline expansion work | 1 + 266 + 1,097 | 1,933 |
 | Existing records relocated | 0 | 306 |
 | Keyed update after expansion | 315 | 11 |
@@ -133,3 +133,18 @@ statement count. A failed duplicate statement and a simulated unavailable
 binding each leave one uncovered statement on those requests. Do not
 interpret their partial totals as complete costs. Local counters are
 useful for comparing query plans and cannot establish a hosted bill.
+
+## Published bucket startup
+
+A published shard needs one read to verify its binding, identity, ownership,
+partition status and generation. Fresh layouts still claim every database.
+Every restart still runs Laravel’s migration checks and schema validation.
+The baseline here includes the read optimizations above.
+
+| Bucket request | Calls before → after | Statements before → after | Rows read before → after | Rows written |
+| --- | ---: | ---: | ---: | ---: |
+| First create after restart, 100 shards | 824 → 524 | 1,227 → 627 | 4,904 → 3,703 | 3 |
+| Boot after expansion, 101 shards | 823 → 520 | 1,230 → 624 | 4,895 → 3,681 | 0 |
+
+Warm creates stayed at 10 calls, 64 rows read and 3 rows written for the
+measured key. Cold work still grows with the number of shards.

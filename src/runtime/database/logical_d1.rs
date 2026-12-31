@@ -189,10 +189,22 @@ async fn prepare_shards(
             buckets::check_layout(&layout, databases.len())?;
         }
         for (index, (database, name)) in databases.iter().zip(&topology.bindings).enumerate() {
-            let published = layout
-                .shards
-                .get(index)
-                .map(|shard| shard.identity.as_str());
+            let published = layout.shards.get(index);
+            if topology.routing == Routing::BucketsV1
+                && let Some(marker) = published
+            {
+                buckets::validate_published(
+                    database.database(),
+                    marker,
+                    &owner,
+                    layout.initial_shards,
+                    published_count,
+                )
+                .await?;
+                continue;
+            }
+
+            let published = published.map(|marker| marker.identity.as_str());
             let marker = ShardedD1::initialize_shard(database.database(), name, &owner, published)
                 .await
                 .map_err(binding_error)?;
@@ -200,8 +212,7 @@ async fn prepare_shards(
                 return Err(binding_error("D1 shard already belongs to a partition").into());
             }
             if topology.routing == Routing::BucketsV1 {
-                buckets::prepare(database.database(), layout.initial_shards, published_count)
-                    .await?;
+                buckets::initialize(database.database(), layout.initial_shards).await?;
             }
             if index >= published_count {
                 layout.shards.push(marker);

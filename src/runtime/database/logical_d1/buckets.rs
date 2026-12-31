@@ -1,5 +1,5 @@
 use super::{
-    D1Database, DatabaseError, Layout, LogicalTable, Routing, Shard, SqliteStatement,
+    D1Database, DatabaseError, Layout, LogicalTable, Routing, Shard, ShardMarker, SqliteStatement,
     binding_error, stable_hash, validated_schema,
 };
 
@@ -17,34 +17,59 @@ pub(super) fn check_layout(layout: &Layout, count: usize) -> Result<(), Database
     Ok(())
 }
 
+// A published bucket shard must already have every marker. Never attempt
+// to reclaim or repair it during boot, even if its binding name is unchanged.
+pub(super) async fn validate_published(
+    database: &D1Database,
+    marker: &ShardMarker,
+    owner: &str,
+    base: usize,
+    generation: usize,
+) -> Result<(), DatabaseError> {
+    let ready = database
+        .prepare(format!(
+            "SELECT 1 AS ready FROM _laravel_d1_identity JOIN _laravel_d1_owner USING (singleton)
+         WHERE singleton = 1 AND binding = ?1 AND identity = ?2 AND owner = ?3
+           AND partition_key IS NULL AND {}",
+            guard(base, generation)
+        ))
+        .bind(&[
+            marker.binding.as_str().into(),
+            marker.identity.as_str().into(),
+            owner.into(),
+        ])
+        .map_err(binding_error)?
+        .first::<u32>(Some("ready"))
+        .await
+        .map_err(binding_error)?;
+    if ready != Some(1) || marker.partition_key.is_some() {
+        return Err(binding_error("Invalid published D1 bucket shard"));
+    }
+    Ok(())
+}
+
 // The first generation distributes buckets round-robin. The base size and
 // generation encode the map without storing a placement for every model.
-pub(super) async fn prepare(
-    database: &D1Database,
-    base: usize,
-    published: usize,
-) -> Result<(), DatabaseError> {
-    if published == 0 {
-        database
-            .batch(vec![
-                database.prepare(
-                    "CREATE TABLE IF NOT EXISTS _laravel_d1_buckets (
+pub(super) async fn initialize(database: &D1Database, base: usize) -> Result<(), DatabaseError> {
+    database
+        .batch(vec![
+            database.prepare(
+                "CREATE TABLE IF NOT EXISTS _laravel_d1_buckets (
                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                     base INTEGER NOT NULL, generation INTEGER NOT NULL
                 )",
-                ),
-                database
-                    .prepare(
-                        "INSERT INTO _laravel_d1_buckets VALUES (1, ?1, ?1)
+            ),
+            database
+                .prepare(
+                    "INSERT INTO _laravel_d1_buckets VALUES (1, ?1, ?1)
                  ON CONFLICT(singleton) DO NOTHING",
-                    )
-                    .bind(&[(base as u32).into()])
-                    .map_err(binding_error)?,
-            ])
-            .await
-            .map_err(binding_error)?;
-    }
-    check(database, base, published.max(base)).await
+                )
+                .bind(&[(base as u32).into()])
+                .map_err(binding_error)?,
+        ])
+        .await
+        .map_err(binding_error)?;
+    check(database, base, base).await
 }
 
 // A missing publication or a data-seeding migration must never turn

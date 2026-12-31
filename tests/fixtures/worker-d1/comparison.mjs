@@ -144,6 +144,9 @@ export async function compareLayouts(t, single, directory, buckets, moveAccess) 
     }
     const cold = await compare('restart create', app => app.insert('cold'));
     assert.deepEqual(cold.single.data, { id: 'cold' });
+    assert.ok(calls(cold.buckets) <= 525);
+    assert.ok(cold.buckets.rows.read < 4800);
+    assert.equal(cold.buckets.rows.written, 3);
     const warm = await compare('warm create', app => app.insert('warm'));
     assert.deepEqual(warm.single.data, { id: 'warm' });
     assert.ok(calls(warm.buckets) <= 10);

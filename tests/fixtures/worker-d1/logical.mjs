@@ -2691,3 +2691,63 @@ test('compare fixed buckets with verified placements and single D1 on 100 shards
 
     await compareLayouts(t, await fixture(single), await fixture(directory), await fixture(buckets), moveAccess);
 });
+
+for (const [label, change] of [
+    ['wrong owner', "UPDATE _laravel_d1_owner SET owner = 'unrelated'"],
+    ['wrong binding', "UPDATE _laravel_d1_identity SET binding = 'DB_01'"],
+    ['changed identity', "UPDATE _laravel_d1_identity SET identity = 'replacement'"],
+    ['partition claim', "UPDATE _laravel_d1_identity SET partition_key = 'assigned'"],
+    ['stale generation', 'UPDATE _laravel_d1_buckets SET generation = 1'],
+    ['changed base', 'UPDATE _laravel_d1_buckets SET base = 3'],
+    ['missing fence', 'DROP TABLE _laravel_d1_buckets'],
+    ['invalid schema', 'ALTER TABLE incidents RENAME COLUMN id TO previous'],
+]) {
+    test('cold bucket boot blocks a write on another shard after ' + label, async t => {
+        const config = bucketConfig();
+        const app = await start(t, config);
+        assert.equal((await app.insert('incident-41')).status, 200);
+        const env = await app.env();
+        await env.DB_02.prepare(change).run();
+
+        await app.update(revision(config, 1));
+        assert.equal((await app.insert('incident-40')).status, 500);
+
+        const current = await app.env();
+        assert.deepEqual(await ids(current.DB_01), []);
+        assert.deepEqual(await current.DB_02.prepare('SELECT * FROM incidents').raw(), [['incident-41']]);
+    });
+}
+
+test('cold bucket boot leaves a missing owner unclaimed', async t => {
+    const config = bucketConfig();
+    const app = await start(t, config);
+    assert.equal((await app.insert('incident-41')).status, 200);
+    const env = await app.env();
+    await env.DB_02.prepare('DELETE FROM _laravel_d1_owner').run();
+
+    await app.update(revision(config, 1));
+    assert.equal((await app.find('incident-41')).status, 500);
+
+    const current = await app.env();
+    assert.deepEqual(await current.DB_02.prepare('SELECT * FROM _laravel_d1_owner').raw(), []);
+    assert.deepEqual(await ids(current.DB_02), [['incident-41']]);
+});
+
+test('cold bucket boot still applies pending Laravel migrations', async t => {
+    const config = bucketConfig();
+    const app = await start(t, config);
+    assert.equal((await app.insert('incident-40')).status, 200);
+    const env = await app.env();
+    await env.DB_02.batch([
+        env.DB_02.prepare('DROP TABLE incidents'),
+        env.DB_02.prepare('DELETE FROM migrations'),
+    ]);
+
+    await app.update(revision(config, 1));
+    assert.equal((await app.insert('incident-41')).status, 200);
+
+    const current = await app.env();
+    assert.deepEqual(await ids(current.DB_01), [['incident-40']]);
+    assert.deepEqual(await ids(current.DB_02), [['incident-41']]);
+    assert.deepEqual(await current.DB_02.prepare('SELECT count(*) FROM migrations').raw(), [[1]]);
+});
